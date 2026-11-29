@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/url"
 
 	"github.com/go-logr/logr"
@@ -31,8 +32,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	dbv1alpha1 "github.com/yaroslav-koval/postgres-database-operator/api/v1alpha1"
+	"github.com/yaroslav-koval/postgres-database-operator/internal/postgres"
 )
 
 // PostgresDatabaseReconciler reconciles a PostgresDatabase object
@@ -50,13 +53,20 @@ const (
 	finalizerName               = "db.yaroslav-koval.github.io/finalizer"
 	connectionSecretSuffix      = "-connection"
 	connectionSecretKeyURL      = "url"
+	connectionSecretKeyUsername = "username"
 	connectionSecretKeyPassword = "password"
 )
 
 var (
-	errSecretKeyNotExist = errors.New("secret key not exists")
-	errInvalidAdminURL   = errors.New("admin URL is not a valid URL")
+	errSecretKeyNotExist  = errors.New("secret key not exists")
+	errInvalidAdminURL    = errors.New("admin URL is not a valid URL")
+	errIncorrectSecretKey = errors.New("incorrect secret key")
 )
+
+type DBCredentials struct {
+	password      string
+	connectionURL string
+}
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -116,15 +126,16 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		"key", pgdb.Spec.External.AdminSecretRef.Key,
 	)
 
-	connectionURL, password, err := r.reconcileDBSecret(ctx, logger, pgdb, adminURL)
+	dbCreds, err := r.reconcileDBSecret(ctx, logger, pgdb, adminURL)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	// TODO: use during DB connection
-	_ = adminURL
-	_ = connectionURL
-	_ = password
+	if err = r.reconcileDatabase(ctx, pgdb, adminURL, dbCreds); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	logger.Info("Role and database are ready", "database", pgdb.Spec.Database)
 
 	return ctrl.Result{}, nil
 }
@@ -147,42 +158,58 @@ func (r *PostgresDatabaseReconciler) getSecret(ctx context.Context, pgdb *dbv1al
 	return string(adminURL), nil
 }
 
-func (r *PostgresDatabaseReconciler) reconcileDBSecret(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, adminURL string) (string, string, error) {
+func (r *PostgresDatabaseReconciler) reconcileDBSecret(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, adminURL string) (DBCredentials, error) {
 	secretName := pgdb.Name + connectionSecretSuffix
 
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{Name: secretName, Namespace: pgdb.Namespace}, secret); err != nil {
 		if apierrors.IsNotFound(err) {
-			secret, connectionURL, password, err := desiredConnectionSecret(pgdb, secretName, adminURL)
+			secret, dbCreds, err := desiredConnectionSecret(pgdb, secretName, adminURL)
 			if err != nil {
-				return "", "", err
+				return DBCredentials{}, err
 			}
 
 			if err = r.Create(ctx, secret); err != nil {
-				return "", "", err
+				return DBCredentials{}, err
 			}
 
 			logger.Info("Secret is created")
 
-			return connectionURL, password, nil
+			return dbCreds, nil
 		}
 
-		return "", "", err
+		return DBCredentials{}, err
 	}
 
 	logger.Info("Secret already exists")
 
-	return string(secret.Data[connectionSecretKeyURL]), string(secret.Data[connectionSecretKeyPassword]), nil
-}
-
-func desiredConnectionSecret(pgdb *dbv1alpha1.PostgresDatabase, secretName, adminURL string) (*corev1.Secret, string, string, error) {
-	u, err := url.Parse(adminURL)
-	if err != nil {
-		return nil, "", "", errInvalidAdminURL
+	connectionURL, ok := secret.Data[connectionSecretKeyURL]
+	if !ok {
+		return DBCredentials{}, fmt.Errorf("%w: %s", errIncorrectSecretKey, connectionSecretKeyURL)
 	}
 
+	pwd, ok := secret.Data[connectionSecretKeyPassword]
+	if !ok {
+		return DBCredentials{}, fmt.Errorf("%w: %s", errIncorrectSecretKey, connectionSecretKeyPassword)
+	}
+
+	dbCreds := DBCredentials{
+		password:      string(pwd),
+		connectionURL: string(connectionURL),
+	}
+
+	return dbCreds, nil
+}
+
+func desiredConnectionSecret(pgdb *dbv1alpha1.PostgresDatabase, secretName, adminURL string) (*corev1.Secret, DBCredentials, error) {
+	u, err := url.Parse(adminURL)
+	if err != nil {
+		return nil, DBCredentials{}, errInvalidAdminURL
+	}
+
+	username := pgdb.Spec.Database
 	pwd := rand.Text()
-	u.User = url.UserPassword(pgdb.Spec.Database, pwd)
+	u.User = url.UserPassword(username, pwd)
 	u.Path = "/" + pgdb.Spec.Database
 	connectionURL := u.String()
 
@@ -193,11 +220,25 @@ func desiredConnectionSecret(pgdb *dbv1alpha1.PostgresDatabase, secretName, admi
 		},
 		StringData: map[string]string{
 			connectionSecretKeyURL:      connectionURL,
+			connectionSecretKeyUsername: username,
 			connectionSecretKeyPassword: pwd,
 		},
 	}
 
-	return secret, connectionURL, pwd, nil
+	return secret, DBCredentials{password: pwd, connectionURL: connectionURL}, nil
+}
+
+func (r *PostgresDatabaseReconciler) reconcileDatabase(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, adminURL string, creds DBCredentials) error {
+	owner := pgdb.Namespace + "/" + pgdb.Name
+
+	err := postgres.EnsureRoleAndDatabase(
+		ctx, adminURL, creds.connectionURL, pgdb.Spec.Database, creds.password, pgdb.Spec.Database, owner,
+	)
+	if errors.Is(err, postgres.ErrPasswordMismatch) || errors.Is(err, postgres.ErrNotOwned) {
+		return reconcile.TerminalError(err)
+	}
+
+	return err
 }
 
 // SetupWithManager sets up the controller with the Manager.
