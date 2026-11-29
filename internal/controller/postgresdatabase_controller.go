@@ -18,10 +18,18 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
+	"net/url"
 
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	dbv1alpha1 "github.com/yaroslav-koval/postgres-database-operator/api/v1alpha1"
@@ -36,6 +44,19 @@ type PostgresDatabaseReconciler struct {
 // +kubebuilder:rbac:groups=db.yaroslav-koval.github.io,resources=postgresdatabases,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=db.yaroslav-koval.github.io,resources=postgresdatabases/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=db.yaroslav-koval.github.io,resources=postgresdatabases/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create
+
+const (
+	finalizerName               = "db.yaroslav-koval.github.io/finalizer"
+	connectionSecretSuffix      = "-connection"
+	connectionSecretKeyURL      = "url"
+	connectionSecretKeyPassword = "password"
+)
+
+var (
+	errSecretKeyNotExist = errors.New("secret key not exists")
+	errInvalidAdminURL   = errors.New("admin URL is not a valid URL")
+)
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -47,11 +68,136 @@ type PostgresDatabaseReconciler struct {
 // For more details, check Reconcile and its Result here:
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
 func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
+	logger := logf.FromContext(ctx)
 
-	// TODO(user): your logic here
+	logger.Info("Reconciliation started", "name", req.NamespacedName)
+	defer logger.Info("Reconciliation finished", "name", req.NamespacedName)
+
+	pgdb := &dbv1alpha1.PostgresDatabase{}
+	if err := r.Get(ctx, req.NamespacedName, pgdb); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	if pgdb.ObjectMeta.DeletionTimestamp.IsZero() {
+		if !controllerutil.ContainsFinalizer(pgdb, finalizerName) {
+			controllerutil.AddFinalizer(pgdb, finalizerName)
+
+			if err := r.Update(ctx, pgdb); err != nil {
+				return ctrl.Result{}, err
+			}
+			logger.Info("Finalizer is added")
+		}
+	} else {
+		if controllerutil.ContainsFinalizer(pgdb, finalizerName) {
+			// TODO write the cleanup
+			logger.Info("Cleanup placeholder")
+
+			// remove finalizer
+			controllerutil.RemoveFinalizer(pgdb, finalizerName)
+			if err := r.Update(ctx, pgdb); err != nil {
+				return ctrl.Result{}, err
+			}
+			logger.Info("Finalizer is removed")
+		} else {
+			logger.Info("Resource didn't have a finalizer")
+		}
+
+		return ctrl.Result{}, nil
+	}
+
+	adminURL, err := r.getSecret(ctx, pgdb)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	logger.Info("Admin URL successfully read",
+		"namespace", pgdb.Namespace,
+		"name", pgdb.Spec.External.AdminSecretRef.Name,
+		"key", pgdb.Spec.External.AdminSecretRef.Key,
+	)
+
+	connectionURL, password, err := r.reconcileDBSecret(ctx, logger, pgdb, adminURL)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// TODO: use during DB connection
+	_ = adminURL
+	_ = connectionURL
+	_ = password
 
 	return ctrl.Result{}, nil
+}
+
+func (r *PostgresDatabaseReconciler) getSecret(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) (string, error) {
+	secret := &corev1.Secret{}
+
+	if err := r.Get(ctx, types.NamespacedName{
+		Namespace: pgdb.GetNamespace(),
+		Name:      pgdb.Spec.External.AdminSecretRef.Name,
+	}, secret); err != nil {
+		return "", err
+	}
+
+	adminURL, ok := secret.Data[pgdb.Spec.External.AdminSecretRef.Key]
+	if !ok {
+		return "", errSecretKeyNotExist
+	}
+
+	return string(adminURL), nil
+}
+
+func (r *PostgresDatabaseReconciler) reconcileDBSecret(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, adminURL string) (string, string, error) {
+	secretName := pgdb.Name + connectionSecretSuffix
+
+	secret := &corev1.Secret{}
+	if err := r.Get(ctx, types.NamespacedName{Name: secretName, Namespace: pgdb.Namespace}, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			secret, connectionURL, password, err := desiredConnectionSecret(pgdb, secretName, adminURL)
+			if err != nil {
+				return "", "", err
+			}
+
+			if err = r.Create(ctx, secret); err != nil {
+				return "", "", err
+			}
+
+			logger.Info("Secret is created")
+
+			return connectionURL, password, nil
+		}
+
+		return "", "", err
+	}
+
+	logger.Info("Secret already exists")
+
+	return string(secret.Data[connectionSecretKeyURL]), string(secret.Data[connectionSecretKeyPassword]), nil
+}
+
+func desiredConnectionSecret(pgdb *dbv1alpha1.PostgresDatabase, secretName, adminURL string) (*corev1.Secret, string, string, error) {
+	u, err := url.Parse(adminURL)
+	if err != nil {
+		return nil, "", "", errInvalidAdminURL
+	}
+
+	pwd := rand.Text()
+	u.User = url.UserPassword(pgdb.Spec.Database, pwd)
+	u.Path = "/" + pgdb.Spec.Database
+	connectionURL := u.String()
+
+	secret := &corev1.Secret{
+		ObjectMeta: ctrl.ObjectMeta{
+			Name:      secretName,
+			Namespace: pgdb.Namespace,
+		},
+		StringData: map[string]string{
+			connectionSecretKeyURL:      connectionURL,
+			connectionSecretKeyPassword: pwd,
+		},
+	}
+
+	return secret, connectionURL, pwd, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
