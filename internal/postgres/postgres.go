@@ -13,6 +13,7 @@ import (
 const (
 	queryTimeout        = 2 * time.Second
 	invalidPasswordCode = "28P01"
+	markPrefix          = "postgres-database-operator: "
 )
 
 var (
@@ -30,7 +31,7 @@ func ReconcileRoleAndDatabase(
 	}
 	defer closeConn(conn)
 
-	mark := "postgres-database-operator: " + owner
+	mark := markPrefix + owner
 
 	roleChanged, err := reconcileRole(ctx, conn, role, password, mark)
 	if err != nil {
@@ -164,6 +165,103 @@ func commentOnDatabase(ctx context.Context, conn *pgx.Conn, database, mark strin
 	return runDDL(ctx, conn,
 		`SELECT format('COMMENT ON DATABASE %I IS %L', $1::text, $2::text)`,
 		database, mark)
+}
+
+func CleanupRoleAndDatabase(ctx context.Context, adminURL, role, database, owner string) (bool, error) {
+	conn, err := connect(ctx, adminURL)
+	if err != nil {
+		return false, err
+	}
+	defer closeConn(conn)
+
+	mark := markPrefix + owner
+
+	roleExists, roleOwned, err := findRole(ctx, conn, role, mark)
+	if err != nil {
+		return false, fmt.Errorf("cleanup role %q: %w", role, err)
+	}
+
+	databaseDropped, databaseErr := cleanupDatabase(ctx, conn, database, role, mark, roleOwned)
+
+	if databaseErr != nil && !errors.Is(databaseErr, ErrNotOwned) {
+		return false, fmt.Errorf("cleanup database %q: %w", database, databaseErr)
+	}
+
+	roleDropped, roleErr := cleanupRole(ctx, conn, role, roleExists, roleOwned)
+
+	if roleErr != nil && !errors.Is(roleErr, ErrNotOwned) {
+		return databaseDropped, fmt.Errorf("cleanup role %q: %w", role, roleErr)
+	}
+
+	return databaseDropped || roleDropped, errors.Join(databaseErr, roleErr)
+}
+
+func findRole(ctx context.Context, conn *pgx.Conn, role, mark string) (exists, owned bool, err error) {
+	var comment *string
+
+	err = queryRow(ctx, conn,
+		`SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = $1`,
+		role).Scan(&comment)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+
+	if err != nil {
+		return false, false, err
+	}
+
+	return true, comment != nil && *comment == mark, nil
+}
+
+func cleanupDatabase(
+	ctx context.Context, conn *pgx.Conn, database, role, mark string, roleOwned bool,
+) (bool, error) {
+	var (
+		comment *string
+		dbOwner string
+	)
+
+	err := queryRow(ctx, conn,
+		`SELECT shobj_description(d.oid, 'pg_database'), r.rolname
+		 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+		 WHERE d.datname = $1`,
+		database).Scan(&comment, &dbOwner)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	marked := comment != nil && *comment == mark
+	createdWithoutMark := comment == nil && dbOwner == role && roleOwned
+
+	if !marked && !createdWithoutMark {
+		return false, fmt.Errorf("database %q: %w", database, ErrNotOwned)
+	}
+
+	err = runDDL(ctx, conn,
+		`SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', $1::text)`,
+		database)
+
+	return err == nil, err
+}
+
+func cleanupRole(ctx context.Context, conn *pgx.Conn, role string, exists, owned bool) (bool, error) {
+	if !exists {
+		return false, nil
+	}
+
+	if !owned {
+		return false, fmt.Errorf("role %q: %w", role, ErrNotOwned)
+	}
+
+	err := runDDL(ctx, conn, `SELECT format('DROP ROLE IF EXISTS %I', $1::text)`, role)
+
+	return err == nil, err
 }
 
 func runDDL(ctx context.Context, conn *pgx.Conn, formatQuery string, args ...any) error {

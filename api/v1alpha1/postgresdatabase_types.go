@@ -56,10 +56,17 @@ type PostgresDatabaseSpec struct {
 
 	// deletionPolicy says what happens to the database when this object is deleted.
 	// +optional
-	// +kubebuilder:validation:Enum=Delete;Retain
 	// +kubebuilder:default=Delete
-	DeletionPolicy string `json:"deletionPolicy,omitempty"`
+	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
 }
+
+// +k8s:enum
+type DeletionPolicy string
+
+const (
+	DeletionPolicyDelete DeletionPolicy = "Delete"
+	DeletionPolicyRetain DeletionPolicy = "Retain"
+)
 
 // ExternalSpec describes a Postgres server that already exists.
 type ExternalSpec struct {

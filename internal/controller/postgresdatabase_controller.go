@@ -49,7 +49,7 @@ type PostgresDatabaseReconciler struct {
 // +kubebuilder:rbac:groups=db.yaroslav-koval.github.io,resources=postgresdatabases,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=db.yaroslav-koval.github.io,resources=postgresdatabases/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=db.yaroslav-koval.github.io,resources=postgresdatabases/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update
 
 const (
 	finalizerName          = "db.yaroslav-koval.github.io/finalizer"
@@ -105,50 +105,19 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	if pgdb.DeletionTimestamp.IsZero() { //nolint:nestif
-		if !controllerutil.ContainsFinalizer(pgdb, finalizerName) {
-			controllerutil.AddFinalizer(pgdb, finalizerName)
-
-			if err := r.Update(ctx, pgdb); err != nil {
-				return ctrl.Result{}, err
-			}
-			logger.Info("Finalizer is added")
-		}
-	} else {
-		if controllerutil.ContainsFinalizer(pgdb, finalizerName) {
-			// TODO write the cleanup
-			logger.Info("Cleanup placeholder")
-
-			// remove finalizer
-			controllerutil.RemoveFinalizer(pgdb, finalizerName)
-			if err := r.Update(ctx, pgdb); err != nil {
-				return ctrl.Result{}, err
-			}
-			logger.Info("Finalizer is removed")
-		} else {
-			logger.Info("Resource didn't have a finalizer")
-		}
-
-		return ctrl.Result{}, nil
-	}
-
-	if len(pgdb.Status.Conditions) == 0 {
-		isUpdated := meta.SetStatusCondition(&pgdb.Status.Conditions, metav1.Condition{
-			Type:               dbv1alpha1.ConditionReady,
-			Status:             metav1.ConditionUnknown,
-			ObservedGeneration: pgdb.Generation,
-			Reason:             dbv1alpha1.ReasonReconciling,
-			Message:            "Starting reconciliation",
-		})
-
-		if isUpdated {
-			if err := r.Status().Update(ctx, pgdb); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-	}
-
 	secretName := pgdb.Name + connectionSecretSuffix
+
+	if !pgdb.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.cleanupAndRemoveFinalizer(ctx, logger, pgdb, secretName)
+	}
+
+	if err := r.reconcileFinalizer(ctx, logger, pgdb); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if err := r.reconcileInitialStatus(ctx, pgdb); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// write error or success status.
 	// Happens after removing finalizer, otherwise it sets condition True after finalizer is removed.
@@ -159,7 +128,7 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}()
 
-	adminURL, err := r.getSecret(ctx, pgdb)
+	adminURL, err := r.getAdminURL(ctx, pgdb)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -185,9 +154,69 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	return ctrl.Result{}, nil
 }
 
+func (r *PostgresDatabaseReconciler) cleanupAndRemoveFinalizer(
+	ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, secretName string,
+) error {
+	if !controllerutil.ContainsFinalizer(pgdb, finalizerName) {
+		logger.Info("Resource didn't have a finalizer")
+
+		return nil
+	}
+
+	if err := r.cleanupResources(ctx, logger, pgdb, secretName); err != nil {
+		return err
+	}
+
+	controllerutil.RemoveFinalizer(pgdb, finalizerName)
+
+	if err := r.Update(ctx, pgdb); err != nil {
+		return err
+	}
+
+	logger.Info("Finalizer is removed")
+
+	return nil
+}
+
+func (r *PostgresDatabaseReconciler) reconcileFinalizer(
+	ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase,
+) error {
+	if controllerutil.ContainsFinalizer(pgdb, finalizerName) {
+		return nil
+	}
+
+	controllerutil.AddFinalizer(pgdb, finalizerName)
+
+	if err := r.Update(ctx, pgdb); err != nil {
+		return err
+	}
+
+	logger.Info("Finalizer is added")
+
+	return nil
+}
+
+func (r *PostgresDatabaseReconciler) reconcileInitialStatus(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) error {
+	if len(pgdb.Status.Conditions) != 0 {
+		return nil
+	}
+
+	meta.SetStatusCondition(&pgdb.Status.Conditions, metav1.Condition{
+		Type:               dbv1alpha1.ConditionReady,
+		Status:             metav1.ConditionUnknown,
+		ObservedGeneration: pgdb.Generation,
+		Reason:             dbv1alpha1.ReasonReconciling,
+		Message:            "Starting reconciliation",
+	})
+
+	return r.Status().Update(ctx, pgdb)
+}
+
 func (r *PostgresDatabaseReconciler) reconcileStatus(
 	ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, secretName string, reconcileErr error,
 ) error {
+	pgdb.Status.SecretName = secretName
+
 	if reconcileErr != nil {
 		isUpdated := meta.SetStatusCondition(&pgdb.Status.Conditions, metav1.Condition{
 			Type:               dbv1alpha1.ConditionReady,
@@ -199,8 +228,6 @@ func (r *PostgresDatabaseReconciler) reconcileStatus(
 		if !isUpdated {
 			return nil
 		}
-
-		pgdb.Status.SecretName = ""
 
 		if err := r.Status().Update(ctx, pgdb); err != nil {
 			logger.Error(err, "Failed to update failure status", "originalErr", reconcileErr)
@@ -219,8 +246,6 @@ func (r *PostgresDatabaseReconciler) reconcileStatus(
 	if !isUpdated {
 		return nil
 	}
-
-	pgdb.Status.SecretName = secretName
 
 	// reconcile is success, but status update failed - return error for Reconcile.
 	if err := r.Status().Update(ctx, pgdb); err != nil {
@@ -242,7 +267,7 @@ func conditionReason(err error) string {
 	return dbv1alpha1.ReasonReconcileFailed
 }
 
-func (r *PostgresDatabaseReconciler) getSecret(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) (string, error) {
+func (r *PostgresDatabaseReconciler) getAdminURL(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) (string, error) {
 	secret := &corev1.Secret{}
 
 	if err := r.Get(ctx, types.NamespacedName{
@@ -268,7 +293,7 @@ func (r *PostgresDatabaseReconciler) reconcileDBSecret(ctx context.Context, logg
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{Name: secretName, Namespace: pgdb.Namespace}, secret); err != nil {
 		if apierrors.IsNotFound(err) {
-			secret, dbCreds, err := desiredConnectionSecret(pgdb, secretName, adminURL)
+			secret, dbCreds, err := r.desiredConnectionSecret(pgdb, secretName, adminURL)
 			if err != nil {
 				return DBCredentials{}, err
 			}
@@ -282,6 +307,10 @@ func (r *PostgresDatabaseReconciler) reconcileDBSecret(ctx context.Context, logg
 			return dbCreds, nil
 		}
 
+		return DBCredentials{}, err
+	}
+
+	if err := r.addOwnershipToSecret(ctx, pgdb, secret); err != nil {
 		return DBCredentials{}, err
 	}
 
@@ -305,7 +334,7 @@ func (r *PostgresDatabaseReconciler) reconcileDBSecret(ctx context.Context, logg
 	return dbCreds, nil
 }
 
-func desiredConnectionSecret(pgdb *dbv1alpha1.PostgresDatabase, secretName, adminURL string) (*corev1.Secret, DBCredentials, error) {
+func (r *PostgresDatabaseReconciler) desiredConnectionSecret(pgdb *dbv1alpha1.PostgresDatabase, secretName, adminURL string) (*corev1.Secret, DBCredentials, error) {
 	u, err := url.Parse(adminURL)
 	if err != nil {
 		return nil, DBCredentials{}, errInvalidAdminURL
@@ -329,11 +358,27 @@ func desiredConnectionSecret(pgdb *dbv1alpha1.PostgresDatabase, secretName, admi
 		},
 	}
 
+	if err = controllerutil.SetControllerReference(pgdb, secret, r.Scheme); err != nil {
+		return nil, DBCredentials{}, err
+	}
+
 	return secret, DBCredentials{password: pwd, connectionURL: connectionURL}, nil
 }
 
+func (r *PostgresDatabaseReconciler) addOwnershipToSecret(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, secret *corev1.Secret) error {
+	if controllerutil.HasControllerReference(secret) {
+		return nil
+	}
+
+	if err := controllerutil.SetControllerReference(pgdb, secret, r.Scheme); err != nil {
+		return err
+	}
+
+	return r.Update(ctx, secret)
+}
+
 func (r *PostgresDatabaseReconciler) reconcileDatabase(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, adminURL string, creds DBCredentials) (bool, error) {
-	owner := pgdb.Namespace + "/" + pgdb.Name
+	owner := constructOwnerFromPGDB(pgdb)
 
 	changed, err := postgres.ReconcileRoleAndDatabase(
 		ctx, adminURL, creds.connectionURL, pgdb.Spec.Database, creds.password, pgdb.Spec.Database, owner,
@@ -343,6 +388,76 @@ func (r *PostgresDatabaseReconciler) reconcileDatabase(ctx context.Context, pgdb
 	}
 
 	return changed, err
+}
+
+func (r *PostgresDatabaseReconciler) cleanupResources(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, secretName string) error {
+	if pgdb.Spec.DeletionPolicy == dbv1alpha1.DeletionPolicyRetain {
+		return r.cleanupWithRetention(ctx, logger, pgdb, secretName)
+	}
+
+	return r.cleanupWithDeletion(ctx, logger, pgdb)
+}
+
+func (r *PostgresDatabaseReconciler) cleanupWithRetention(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, secretName string) error {
+	logger.Info("DB and role retained",
+		"deletionPolicy", pgdb.Spec.DeletionPolicy,
+		"database", pgdb.Spec.Database)
+
+	secret := &corev1.Secret{}
+	err := r.Get(ctx, types.NamespacedName{
+		Namespace: pgdb.Namespace,
+		Name:      secretName,
+	}, secret)
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+
+	hasRef := controllerutil.HasControllerReference(secret)
+	if hasRef {
+		if err = controllerutil.RemoveControllerReference(pgdb, secret, r.Scheme); err != nil {
+			return err
+		}
+
+		if err = r.Update(ctx, secret); err != nil {
+			return err
+		}
+	}
+
+	logger.Info("Secret retained",
+		"secret", secretName)
+
+	return nil
+}
+
+func (r *PostgresDatabaseReconciler) cleanupWithDeletion(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase) error {
+	adminURL, err := r.getAdminURL(ctx, pgdb)
+	if err != nil {
+		return err
+	}
+
+	owner := constructOwnerFromPGDB(pgdb)
+
+	isDeleted, err := postgres.CleanupRoleAndDatabase(ctx, adminURL, pgdb.Spec.Database, pgdb.Spec.Database, owner)
+	if err != nil {
+		if errors.Is(err, postgres.ErrNotOwned) {
+			// not owned object shouldn't block resource deletion.
+			logger.Info("DB drop skipped",
+				"reason", err.Error())
+			return nil
+		}
+
+		return err
+	}
+
+	logger.Info("DB cleanup finished",
+		"database", pgdb.Spec.Database,
+		"isDBDeleted", isDeleted)
+
+	return nil
+}
+
+func constructOwnerFromPGDB(pgdb *dbv1alpha1.PostgresDatabase) string {
+	return pgdb.Namespace + "/" + pgdb.Name
 }
 
 // SetupWithManager sets up the controller with the Manager.
