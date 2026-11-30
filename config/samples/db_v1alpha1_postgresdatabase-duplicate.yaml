@@ -1,0 +1,14 @@
+apiVersion: db.yaroslav-koval.github.io/v1alpha1
+kind: PostgresDatabase
+metadata:
+  labels:
+    app.kubernetes.io/name: postgres-database-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: postgresdatabase-sample-conflict
+spec:
+  database: orders
+  external:
+    adminSecretRef:
+      name: postgres-admin
+      key: url
+  deletionPolicy: Delete

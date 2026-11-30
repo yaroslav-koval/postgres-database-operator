@@ -21,6 +21,17 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
+const (
+	ConditionReady = "Ready"
+
+	ReasonReconciling         = "Reconciling"
+	ReasonProvisioned         = "Provisioned"
+	ReasonReconcileFailed     = "ReconcileFailed"
+	ReasonIncorrectResource   = "IncorrectResource"
+	ReasonPostgresConnection  = "PostgresConnection"
+	ReasonAdminSecretNotFound = "AdminSecretNotFound"
+)
+
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
@@ -101,6 +112,10 @@ type PostgresDatabaseStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=pgdb
+// +kubebuilder:printcolumn:name="Database",type=string,JSONPath=`.spec.database`
+// +kubebuilder:printcolumn:name="SecretName",type=string,JSONPath=`.status.secretName`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=='Ready')].reason`
 
 // PostgresDatabase is the Schema for the postgresdatabases API
 type PostgresDatabase struct {

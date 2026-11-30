@@ -16,7 +16,21 @@ spec:
     singular: postgresdatabase
   scope: Namespaced
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .spec.database
+      name: Database
+      type: string
+    - jsonPath: .status.secretName
+      name: SecretName
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].reason
+      name: Reason
+      priority: 1
+      type: string
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: PostgresDatabase is the Schema for the postgresdatabases API

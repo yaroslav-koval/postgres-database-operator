@@ -21,30 +21,34 @@ var (
 	ErrPasswordMismatch = errors.New("password does not match the role in postgres")
 )
 
-func EnsureRoleAndDatabase(
+func ReconcileRoleAndDatabase(
 	ctx context.Context, adminURL, connectionURL, role, password, database, owner string,
-) error {
+) (bool, error) {
 	conn, err := connect(ctx, adminURL)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer closeConn(conn)
 
 	mark := "postgres-database-operator: " + owner
 
-	if err = ensureRole(ctx, conn, role, password, mark); err != nil {
-		return fmt.Errorf("ensure role %q: %w", role, err)
+	roleChanged, err := reconcileRole(ctx, conn, role, password, mark)
+	if err != nil {
+		return false, fmt.Errorf("reconcile role %q: %w", role, err)
 	}
 
-	if err = ensureDatabase(ctx, conn, database, role, mark); err != nil {
-		return fmt.Errorf("ensure database %q: %w", database, err)
+	databaseChanged, err := reconcileDatabase(ctx, conn, database, role, mark)
+	if err != nil {
+		return roleChanged, fmt.Errorf("reconcile database %q: %w", database, err)
 	}
+
+	changed := roleChanged || databaseChanged
 
 	if err = verifyLogin(ctx, connectionURL); err != nil {
-		return fmt.Errorf("verify login of role %q: %w", role, err)
+		return changed, fmt.Errorf("verify login of role %q: %w", role, err)
 	}
 
-	return nil
+	return changed, nil
 }
 
 func verifyLogin(ctx context.Context, connectionURL string) error {
@@ -90,7 +94,7 @@ func closeConn(conn *pgx.Conn) {
 	_ = conn.Close(ctx)
 }
 
-func ensureRole(ctx context.Context, conn *pgx.Conn, role, password, mark string) error {
+func reconcileRole(ctx context.Context, conn *pgx.Conn, role, password, mark string) (bool, error) {
 	var comment *string
 
 	err := queryRow(ctx, conn,
@@ -98,24 +102,26 @@ func ensureRole(ctx context.Context, conn *pgx.Conn, role, password, mark string
 		role).Scan(&comment)
 
 	if errors.Is(err, pgx.ErrNoRows) {
-		return runDDL(ctx, conn,
+		err = runDDL(ctx, conn,
 			`SELECT format('CREATE ROLE %I WITH LOGIN PASSWORD %L; COMMENT ON ROLE %I IS %L',
 			 $1::text, $2::text, $1::text, $3::text)`,
 			role, password, mark)
+
+		return err == nil, err
 	}
 
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if comment == nil || *comment != mark {
-		return ErrNotOwned
+		return false, ErrNotOwned
 	}
 
-	return nil
+	return false, nil
 }
 
-func ensureDatabase(ctx context.Context, conn *pgx.Conn, database, role, mark string) error {
+func reconcileDatabase(ctx context.Context, conn *pgx.Conn, database, role, mark string) (bool, error) {
 	var (
 		comment *string
 		dbOwner string
@@ -131,25 +137,27 @@ func ensureDatabase(ctx context.Context, conn *pgx.Conn, database, role, mark st
 		if err = runDDL(ctx, conn,
 			`SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text)`,
 			database, role); err != nil {
-			return err
+			return false, err
 		}
 
-		return commentOnDatabase(ctx, conn, database, mark)
+		return true, commentOnDatabase(ctx, conn, database, mark)
 	}
 
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if comment != nil && *comment == mark {
-		return nil
+		return false, nil
 	}
 
 	if comment == nil && dbOwner == role {
-		return commentOnDatabase(ctx, conn, database, mark)
+		err = commentOnDatabase(ctx, conn, database, mark)
+
+		return err == nil, err
 	}
 
-	return ErrNotOwned
+	return false, ErrNotOwned
 }
 
 func commentOnDatabase(ctx context.Context, conn *pgx.Conn, database, mark string) error {
