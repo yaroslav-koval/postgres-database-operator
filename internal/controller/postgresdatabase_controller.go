@@ -55,7 +55,7 @@ type PostgresDatabaseReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 const (
-	finalizerName          = "db.yaroslav-koval.github.io/finalizer"
+	finalizerName          = dbv1alpha1.APIGroup + "/finalizer"
 	connectionSecretSuffix = "-connection"
 
 	connectionSecretKeyURL      = "url"
@@ -369,6 +369,7 @@ func (r *PostgresDatabaseReconciler) desiredConnectionSecret(pgdb *dbv1alpha1.Po
 		ObjectMeta: ctrl.ObjectMeta{
 			Name:      secretName,
 			Namespace: pgdb.Namespace,
+			Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
 		},
 		StringData: map[string]string{
 			connectionSecretKeyURL:      connectionURL,
@@ -656,6 +657,7 @@ func constructOwnerFromPGDB(pgdb *dbv1alpha1.PostgresDatabase) string {
 func (r *PostgresDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&dbv1alpha1.PostgresDatabase{}).
+		Owns(&corev1.Secret{}).
 		Named("postgresdatabase").
 		Complete(r)
 }

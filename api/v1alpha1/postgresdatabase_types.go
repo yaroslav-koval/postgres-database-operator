@@ -58,6 +58,10 @@ const (
 	ActionProvision   = "Provision"
 	ActionVerifyLogin = "VerifyLogin"
 	ActionCleanup     = "Cleanup"
+
+	APIGroup     = "db.yaroslav-koval.github.io"
+	WatchedLabel = APIGroup + "/watched"
+	WatchedValue = "true"
 )
 
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!

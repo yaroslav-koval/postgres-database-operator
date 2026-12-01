@@ -3,6 +3,8 @@ kind: Secret
 metadata:
   name: postgres-admin
   namespace: default
+  labels:
+    db.yaroslav-koval.github.io/watched: "true"
 type: Opaque
 stringData:
   password: 904819c51094a03497408dc4
