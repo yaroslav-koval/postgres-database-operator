@@ -17,62 +17,32 @@ const (
 )
 
 var (
+	ErrInvalidURL       = errors.New("connection URL is not valid")
 	ErrConnect          = errors.New("could not connect to the postgres server")
 	ErrNotOwned         = errors.New("object exists but was not created for this owner")
 	ErrPasswordMismatch = errors.New("password does not match the role in postgres")
 )
 
-func ReconcileRoleAndDatabase(
-	ctx context.Context, adminURL, connectionURL, role, password, database, owner string,
-) (bool, error) {
-	conn, err := connect(ctx, adminURL)
-	if err != nil {
-		return false, err
-	}
-	defer closeConn(conn)
-
-	mark := markPrefix + owner
-
-	roleChanged, err := reconcileRole(ctx, conn, role, password, mark)
-	if err != nil {
-		return false, fmt.Errorf("reconcile role %q: %w", role, err)
-	}
-
-	databaseChanged, err := reconcileDatabase(ctx, conn, database, role, mark)
-	if err != nil {
-		return roleChanged, fmt.Errorf("reconcile database %q: %w", database, err)
-	}
-
-	changed := roleChanged || databaseChanged
-
-	if err = verifyLogin(ctx, connectionURL); err != nil {
-		return changed, fmt.Errorf("verify login of role %q: %w", role, err)
-	}
-
-	return changed, nil
+type Client struct {
+	conn *pgx.Conn
 }
 
-func verifyLogin(ctx context.Context, connectionURL string) error {
-	conn, err := connect(ctx, connectionURL)
+// Connect opens a connection with the admin URL.
+// Errors: ErrInvalidURL when the URL cannot be parsed; ErrConnect when the connection fails.
+// No other errors are possible.
+func Connect(ctx context.Context, adminURL string) (*Client, error) {
+	conn, err := connect(ctx, adminURL)
 	if err != nil {
-		var pgErr *pgconn.PgError
-
-		if errors.As(err, &pgErr) && pgErr.Code == invalidPasswordCode {
-			return ErrPasswordMismatch
-		}
-
-		return err
+		return nil, err
 	}
 
-	closeConn(conn)
-
-	return nil
+	return &Client{conn: conn}, nil
 }
 
 func connect(ctx context.Context, connectionURL string) (*pgx.Conn, error) {
 	config, err := pgx.ParseConfig(connectionURL)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid URL", ErrConnect)
+		return nil, ErrInvalidURL
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
@@ -87,6 +57,10 @@ func connect(ctx context.Context, connectionURL string) (*pgx.Conn, error) {
 	return conn, nil
 }
 
+func (c *Client) Close() {
+	closeConn(c.conn)
+}
+
 func closeConn(conn *pgx.Conn) {
 	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 
@@ -95,34 +69,60 @@ func closeConn(conn *pgx.Conn) {
 	_ = conn.Close(ctx)
 }
 
-func reconcileRole(ctx context.Context, conn *pgx.Conn, role, password, mark string) (bool, error) {
+// ReconcileRole creates the role when it does not exist. It returns true when it created the role.
+// Errors: ErrNotOwned when the role exists without the mark of this owner; any other error is a failed query.
+func (c *Client) ReconcileRole(ctx context.Context, role, password, owner string) (bool, error) {
 	var comment *string
 
-	err := queryRow(ctx, conn,
+	err := queryRow(ctx, c.conn,
 		`SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = $1`,
 		role).Scan(&comment)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		err = runDDL(ctx, conn,
-			`SELECT format('CREATE ROLE %I WITH LOGIN PASSWORD %L; COMMENT ON ROLE %I IS %L',
-			 $1::text, $2::text, $1::text, $3::text)`,
-			role, password, mark)
-
-		return err == nil, err
-	}
-
 	if err != nil {
-		return false, err
+		if errors.Is(err, pgx.ErrNoRows) {
+			return createRole(ctx, c.conn, role, password, markPrefix+owner)
+		}
+
+		return false, fmt.Errorf("reconcile role %q: %w", role, err)
 	}
 
-	if comment == nil || *comment != mark {
-		return false, ErrNotOwned
+	if comment == nil || *comment != markPrefix+owner {
+		return false, fmt.Errorf("reconcile role %q: %w", role, ErrNotOwned)
 	}
 
 	return false, nil
 }
 
-func reconcileDatabase(ctx context.Context, conn *pgx.Conn, database, role, mark string) (bool, error) {
+func createRole(ctx context.Context, conn *pgx.Conn, role, password, mark string) (bool, error) {
+	err := runDDL(ctx, conn,
+		`SELECT format('CREATE ROLE %I WITH LOGIN PASSWORD %L; COMMENT ON ROLE %I IS %L',
+		 $1::text, $2::text, $1::text, $3::text)`,
+		role, password, mark)
+	if err != nil {
+		return false, fmt.Errorf("reconcile role %q: %w", role, err)
+	}
+
+	return true, nil
+}
+
+type DBReconciliationResult struct {
+	Created   bool
+	MarkAdded bool
+}
+
+// ReconcileDatabase creates the database owned by the role when it does not exist.
+// Created is true when it created the database.
+// MarkAdded is true when the database existed without a mark, owned by the role, and only the mark was added.
+// Errors: ErrNotOwned when the database exists and belongs to another owner; any other error is a failed query.
+func (c *Client) ReconcileDatabase(ctx context.Context, database, role, owner string) (DBReconciliationResult, error) {
+	result, err := reconcileDatabase(ctx, c.conn, database, role, markPrefix+owner)
+	if err != nil {
+		return result, fmt.Errorf("reconcile database %q: %w", database, err)
+	}
+
+	return result, nil
+}
+
+func reconcileDatabase(ctx context.Context, conn *pgx.Conn, database, role, mark string) (DBReconciliationResult, error) {
 	var (
 		comment *string
 		dbOwner string
@@ -133,32 +133,36 @@ func reconcileDatabase(ctx context.Context, conn *pgx.Conn, database, role, mark
 		 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
 		 WHERE d.datname = $1`,
 		database).Scan(&comment, &dbOwner)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		if err = runDDL(ctx, conn,
-			`SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text)`,
-			database, role); err != nil {
-			return false, err
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return createDatabase(ctx, conn, database, role, mark)
 		}
 
-		return true, commentOnDatabase(ctx, conn, database, mark)
-	}
-
-	if err != nil {
-		return false, err
+		return DBReconciliationResult{}, err
 	}
 
 	if comment != nil && *comment == mark {
-		return false, nil
+		return DBReconciliationResult{}, nil
 	}
 
 	if comment == nil && dbOwner == role {
 		err = commentOnDatabase(ctx, conn, database, mark)
 
-		return err == nil, err
+		return DBReconciliationResult{MarkAdded: err == nil}, err
 	}
 
-	return false, ErrNotOwned
+	return DBReconciliationResult{}, ErrNotOwned
+}
+
+func createDatabase(ctx context.Context, conn *pgx.Conn, database, role, mark string) (DBReconciliationResult, error) {
+	err := runDDL(ctx, conn,
+		`SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text)`,
+		database, role)
+	if err != nil {
+		return DBReconciliationResult{}, err
+	}
+
+	return DBReconciliationResult{Created: true}, commentOnDatabase(ctx, conn, database, mark)
 }
 
 func commentOnDatabase(ctx context.Context, conn *pgx.Conn, database, mark string) error {
@@ -167,72 +171,59 @@ func commentOnDatabase(ctx context.Context, conn *pgx.Conn, database, mark strin
 		database, mark)
 }
 
-func CleanupRoleAndDatabase(ctx context.Context, adminURL, role, database, owner string) (bool, error) {
-	conn, err := connect(ctx, adminURL)
+// VerifyLogin opens and closes a connection with the given URL.
+// Errors: ErrInvalidURL when the URL cannot be parsed; ErrPasswordMismatch when the server rejects the password;
+// ErrConnect for any other failed connection.
+func VerifyLogin(ctx context.Context, connectionURL string) error {
+	conn, err := connect(ctx, connectionURL)
+	if err != nil {
+		var pgErr *pgconn.PgError
+
+		if errors.As(err, &pgErr) && pgErr.Code == invalidPasswordCode {
+			return fmt.Errorf("verify login: %w", ErrPasswordMismatch)
+		}
+
+		return fmt.Errorf("verify login: %w", err)
+	}
+
+	closeConn(conn)
+
+	return nil
+}
+
+// CleanupDatabase drops the database and closes its open connections. It returns true when it dropped the database.
+// A database that does not exist is not an error.
+// Errors: ErrNotOwned when the database belongs to another owner; any other error is a failed query.
+func (c *Client) CleanupDatabase(ctx context.Context, database, role, owner string) (bool, error) {
+	dropped, err := cleanupDatabase(ctx, c.conn, database, role, markPrefix+owner)
+	if err != nil {
+		return false, fmt.Errorf("cleanup database %q: %w", database, err)
+	}
+
+	return dropped, nil
+}
+
+func cleanupDatabase(ctx context.Context, conn *pgx.Conn, database, role, mark string) (bool, error) {
+	_, roleOwned, err := findRole(ctx, conn, role, mark)
 	if err != nil {
 		return false, err
 	}
-	defer closeConn(conn)
 
-	mark := markPrefix + owner
-
-	roleExists, roleOwned, err := findRole(ctx, conn, role, mark)
-	if err != nil {
-		return false, fmt.Errorf("cleanup role %q: %w", role, err)
-	}
-
-	databaseDropped, databaseErr := cleanupDatabase(ctx, conn, database, role, mark, roleOwned)
-
-	if databaseErr != nil && !errors.Is(databaseErr, ErrNotOwned) {
-		return false, fmt.Errorf("cleanup database %q: %w", database, databaseErr)
-	}
-
-	roleDropped, roleErr := cleanupRole(ctx, conn, role, roleExists, roleOwned)
-
-	if roleErr != nil && !errors.Is(roleErr, ErrNotOwned) {
-		return databaseDropped, fmt.Errorf("cleanup role %q: %w", role, roleErr)
-	}
-
-	return databaseDropped || roleDropped, errors.Join(databaseErr, roleErr)
-}
-
-func findRole(ctx context.Context, conn *pgx.Conn, role, mark string) (exists, owned bool, err error) {
-	var comment *string
-
-	err = queryRow(ctx, conn,
-		`SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = $1`,
-		role).Scan(&comment)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, false, nil
-	}
-
-	if err != nil {
-		return false, false, err
-	}
-
-	return true, comment != nil && *comment == mark, nil
-}
-
-func cleanupDatabase(
-	ctx context.Context, conn *pgx.Conn, database, role, mark string, roleOwned bool,
-) (bool, error) {
 	var (
 		comment *string
 		dbOwner string
 	)
 
-	err := queryRow(ctx, conn,
+	err = queryRow(ctx, conn,
 		`SELECT shobj_description(d.oid, 'pg_database'), r.rolname
 		 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
 		 WHERE d.datname = $1`,
 		database).Scan(&comment, &dbOwner)
-
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+
 		return false, err
 	}
 
@@ -240,7 +231,7 @@ func cleanupDatabase(
 	createdWithoutMark := comment == nil && dbOwner == role && roleOwned
 
 	if !marked && !createdWithoutMark {
-		return false, fmt.Errorf("database %q: %w", database, ErrNotOwned)
+		return false, ErrNotOwned
 	}
 
 	err = runDDL(ctx, conn,
@@ -250,18 +241,45 @@ func cleanupDatabase(
 	return err == nil, err
 }
 
-func cleanupRole(ctx context.Context, conn *pgx.Conn, role string, exists, owned bool) (bool, error) {
+func findRole(ctx context.Context, conn *pgx.Conn, role, mark string) (exists, owned bool, err error) {
+	var comment *string
+
+	err = queryRow(ctx, conn,
+		`SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = $1`,
+		role).Scan(&comment)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, false, nil
+		}
+
+		return false, false, err
+	}
+
+	return true, comment != nil && *comment == mark, nil
+}
+
+// CleanupRole drops the role. It returns true when it dropped the role.
+// A role that does not exist is not an error. A role that still owns a database cannot be dropped.
+// Errors: ErrNotOwned when the role has no mark of this owner; any other error is a failed query.
+func (c *Client) CleanupRole(ctx context.Context, role, owner string) (bool, error) {
+	exists, owned, err := findRole(ctx, c.conn, role, markPrefix+owner)
+	if err != nil {
+		return false, fmt.Errorf("cleanup role %q: %w", role, err)
+	}
+
 	if !exists {
 		return false, nil
 	}
 
 	if !owned {
-		return false, fmt.Errorf("role %q: %w", role, ErrNotOwned)
+		return false, fmt.Errorf("cleanup role %q: %w", role, ErrNotOwned)
 	}
 
-	err := runDDL(ctx, conn, `SELECT format('DROP ROLE IF EXISTS %I', $1::text)`, role)
+	if err = runDDL(ctx, c.conn, `SELECT format('DROP ROLE IF EXISTS %I', $1::text)`, role); err != nil {
+		return false, fmt.Errorf("cleanup role %q: %w", role, err)
+	}
 
-	return err == nil, err
+	return true, nil
 }
 
 func runDDL(ctx context.Context, conn *pgx.Conn, formatQuery string, args ...any) error {

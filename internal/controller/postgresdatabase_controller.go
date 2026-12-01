@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -43,13 +44,15 @@ import (
 // PostgresDatabaseReconciler reconciles a PostgresDatabase object
 type PostgresDatabaseReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme   *runtime.Scheme
+	Recorder events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=db.yaroslav-koval.github.io,resources=postgresdatabases,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=db.yaroslav-koval.github.io,resources=postgresdatabases/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=db.yaroslav-koval.github.io,resources=postgresdatabases/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 const (
 	finalizerName          = "db.yaroslav-koval.github.io/finalizer"
@@ -61,10 +64,11 @@ const (
 )
 
 var (
-	errAdminSecretNotFound = errors.New("admin secret not found")
-	errSecretKeyNotExist   = errors.New("secret key not exists")
-	errInvalidAdminURL     = errors.New("admin URL is not a valid URL")
-	errIncorrectSecretKey  = errors.New("incorrect secret key")
+	errAdminSecretNotFound      = errors.New("admin secret not found")
+	errSecretKeyNotFound        = errors.New("secret key not found")
+	errInvalidAdminURL          = errors.New("admin URL is not a valid URL")
+	errIncorrectSecretKey       = errors.New("incorrect secret key")
+	errUnexpectedDeletionPolicy = errors.New("unexpected DeletionPolicy")
 )
 
 var conditionReasons = []struct {
@@ -72,9 +76,10 @@ var conditionReasons = []struct {
 	conditionReason string
 }{
 	{errAdminSecretNotFound, dbv1alpha1.ReasonAdminSecretNotFound},
-	{errSecretKeyNotExist, dbv1alpha1.ReasonIncorrectResource},
+	{errSecretKeyNotFound, dbv1alpha1.ReasonIncorrectResource},
 	{errInvalidAdminURL, dbv1alpha1.ReasonIncorrectResource},
 	{errIncorrectSecretKey, dbv1alpha1.ReasonIncorrectResource},
+	{postgres.ErrInvalidURL, dbv1alpha1.ReasonIncorrectResource},
 	{postgres.ErrConnect, dbv1alpha1.ReasonPostgresConnection},
 	{postgres.ErrNotOwned, dbv1alpha1.ReasonIncorrectResource},
 	{postgres.ErrPasswordMismatch, dbv1alpha1.ReasonIncorrectResource},
@@ -128,28 +133,19 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}()
 
-	adminURL, err := r.getAdminURL(ctx, pgdb)
+	adminURL, err := r.getAdminURL(ctx, logger, pgdb, dbv1alpha1.ActionProvision)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-
-	logger.Info("Admin URL successfully read",
-		"namespace", pgdb.Namespace,
-		"name", pgdb.Spec.External.AdminSecretRef.Name,
-		"key", pgdb.Spec.External.AdminSecretRef.Key,
-	)
 
 	dbCreds, err := r.reconcileDBSecret(ctx, logger, pgdb, adminURL, secretName)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	changed, err := r.reconcileDatabase(ctx, pgdb, adminURL, dbCreds)
-	if err != nil {
+	if err = r.reconcileRoleAndDatabase(ctx, logger, pgdb, adminURL, dbCreds); err != nil {
 		return ctrl.Result{}, err
 	}
-
-	logger.Info("Role and database are ready", "database", pgdb.Spec.Database, "changed", changed)
 
 	return ctrl.Result{}, nil
 }
@@ -267,7 +263,7 @@ func conditionReason(err error) string {
 	return dbv1alpha1.ReasonReconcileFailed
 }
 
-func (r *PostgresDatabaseReconciler) getAdminURL(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) (string, error) {
+func (r *PostgresDatabaseReconciler) getAdminURL(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, eventAction string) (string, error) {
 	secret := &corev1.Secret{}
 
 	if err := r.Get(ctx, types.NamespacedName{
@@ -275,6 +271,10 @@ func (r *PostgresDatabaseReconciler) getAdminURL(ctx context.Context, pgdb *dbv1
 		Name:      pgdb.Spec.External.AdminSecretRef.Name,
 	}, secret); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+				dbv1alpha1.EventReasonAdminSecretNotFound, eventAction,
+				"Admin secret %q not found", pgdb.Spec.External.AdminSecretRef.Name)
+
 			return "", fmt.Errorf("%w: %w", errAdminSecretNotFound, err)
 		}
 
@@ -283,53 +283,68 @@ func (r *PostgresDatabaseReconciler) getAdminURL(ctx context.Context, pgdb *dbv1
 
 	adminURL, ok := secret.Data[pgdb.Spec.External.AdminSecretRef.Key]
 	if !ok {
-		return "", errSecretKeyNotExist
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonAdminSecretIncorrectKey, eventAction,
+			"Incorrect key %q in admin secret %q",
+			pgdb.Spec.External.AdminSecretRef.Key, pgdb.Spec.External.AdminSecretRef.Name)
+
+		return "", errSecretKeyNotFound
 	}
+
+	logger.Info("Admin URL successfully read",
+		"namespace", pgdb.Namespace,
+		"name", pgdb.Spec.External.AdminSecretRef.Name,
+		"key", pgdb.Spec.External.AdminSecretRef.Key,
+	)
 
 	return string(adminURL), nil
 }
 
 func (r *PostgresDatabaseReconciler) reconcileDBSecret(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, adminURL, secretName string) (DBCredentials, error) {
 	secret := &corev1.Secret{}
-	if err := r.Get(ctx, types.NamespacedName{Name: secretName, Namespace: pgdb.Namespace}, secret); err != nil {
+
+	err := r.Get(ctx, types.NamespacedName{Name: secretName, Namespace: pgdb.Namespace}, secret)
+	if err != nil {
 		if apierrors.IsNotFound(err) {
-			secret, dbCreds, err := r.desiredConnectionSecret(pgdb, secretName, adminURL)
-			if err != nil {
-				return DBCredentials{}, err
-			}
-
-			if err = r.Create(ctx, secret); err != nil {
-				return DBCredentials{}, err
-			}
-
-			logger.Info("Secret is created")
-
-			return dbCreds, nil
+			return r.createConnectionSecret(ctx, logger, pgdb, adminURL, secretName)
 		}
 
 		return DBCredentials{}, err
 	}
 
-	if err := r.addOwnershipToSecret(ctx, pgdb, secret); err != nil {
+	if err = r.addOwnershipToSecret(ctx, pgdb, secret); err != nil {
 		return DBCredentials{}, err
 	}
 
 	logger.Info("Secret already exists")
 
-	connectionURL, ok := secret.Data[connectionSecretKeyURL]
-	if !ok {
-		return DBCredentials{}, fmt.Errorf("%w: %q", errIncorrectSecretKey, connectionSecretKeyURL)
+	creds, err := credentialsFromSecret(secret)
+	if err != nil {
+		r.Recorder.Eventf(pgdb, secret, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonSecretIncorrectKey, dbv1alpha1.ActionProvision,
+			"Failed to get secret data: %s", err.Error())
+
+		return DBCredentials{}, err
 	}
 
-	pwd, ok := secret.Data[connectionSecretKeyPassword]
-	if !ok {
-		return DBCredentials{}, fmt.Errorf("%w: %q", errIncorrectSecretKey, connectionSecretKeyPassword)
+	return creds, nil
+}
+
+func (r *PostgresDatabaseReconciler) createConnectionSecret(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, adminURL, secretName string) (DBCredentials, error) {
+	secret, dbCreds, err := r.desiredConnectionSecret(pgdb, secretName, adminURL)
+	if err != nil {
+		return DBCredentials{}, err
 	}
 
-	dbCreds := DBCredentials{
-		password:      string(pwd),
-		connectionURL: string(connectionURL),
+	if err = r.Create(ctx, secret); err != nil {
+		return DBCredentials{}, err
 	}
+
+	logger.Info("Secret is created")
+
+	r.Recorder.Eventf(pgdb, secret, corev1.EventTypeNormal,
+		dbv1alpha1.EventReasonSecretProvisioned, dbv1alpha1.ActionProvision,
+		"Secret %q provisioned", secret.Name)
 
 	return dbCreds, nil
 }
@@ -337,6 +352,10 @@ func (r *PostgresDatabaseReconciler) reconcileDBSecret(ctx context.Context, logg
 func (r *PostgresDatabaseReconciler) desiredConnectionSecret(pgdb *dbv1alpha1.PostgresDatabase, secretName, adminURL string) (*corev1.Secret, DBCredentials, error) {
 	u, err := url.Parse(adminURL)
 	if err != nil {
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonPostgresInvalidConnectionString, dbv1alpha1.ActionProvision,
+			"Invalid admin connection string")
+
 		return nil, DBCredentials{}, errInvalidAdminURL
 	}
 
@@ -377,25 +396,135 @@ func (r *PostgresDatabaseReconciler) addOwnershipToSecret(ctx context.Context, p
 	return r.Update(ctx, secret)
 }
 
-func (r *PostgresDatabaseReconciler) reconcileDatabase(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, adminURL string, creds DBCredentials) (bool, error) {
-	owner := constructOwnerFromPGDB(pgdb)
-
-	changed, err := postgres.ReconcileRoleAndDatabase(
-		ctx, adminURL, creds.connectionURL, pgdb.Spec.Database, creds.password, pgdb.Spec.Database, owner,
-	)
-	if errors.Is(err, postgres.ErrPasswordMismatch) || errors.Is(err, postgres.ErrNotOwned) {
-		return changed, reconcile.TerminalError(err)
+func credentialsFromSecret(secret *corev1.Secret) (DBCredentials, error) {
+	connectionURL, ok := secret.Data[connectionSecretKeyURL]
+	if !ok {
+		return DBCredentials{}, fmt.Errorf("%w: %q", errIncorrectSecretKey, connectionSecretKeyURL)
 	}
 
-	return changed, err
+	pwd, ok := secret.Data[connectionSecretKeyPassword]
+	if !ok {
+		return DBCredentials{}, fmt.Errorf("%w: %q", errIncorrectSecretKey, connectionSecretKeyPassword)
+	}
+
+	return DBCredentials{password: string(pwd), connectionURL: string(connectionURL)}, nil
+}
+
+func (r *PostgresDatabaseReconciler) postgresConnect(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, adminURL, eventAction string) (*postgres.Client, error) {
+	pg, err := postgres.Connect(ctx, adminURL)
+	if err != nil {
+		switch {
+		case errors.Is(err, postgres.ErrInvalidURL):
+			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+				dbv1alpha1.EventReasonPostgresInvalidConnectionString, eventAction,
+				"Invalid admin connection string")
+		default:
+			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+				dbv1alpha1.EventReasonPostgresConnectionFailed, eventAction,
+				"Postgres connection failed: %s", err.Error())
+		}
+
+		return nil, err
+	}
+
+	return pg, nil
+}
+
+func (r *PostgresDatabaseReconciler) reconcileRoleAndDatabase(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, adminURL string, creds DBCredentials) error {
+	pg, err := r.postgresConnect(ctx, pgdb, adminURL, dbv1alpha1.ActionProvision)
+	if err != nil {
+		return err
+	}
+	defer pg.Close()
+
+	role := pgdb.Spec.Database
+	database := pgdb.Spec.Database
+	owner := constructOwnerFromPGDB(pgdb)
+
+	roleCreated, err := pg.ReconcileRole(ctx, role, creds.password, owner)
+	if err != nil {
+		if errors.Is(err, postgres.ErrNotOwned) {
+			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+				dbv1alpha1.EventReasonAnotherRoleOwner, dbv1alpha1.ActionProvision,
+				"DB role %q belongs to another owner: %s", role, err)
+
+			return reconcile.TerminalError(err)
+		}
+
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonRoleCreateFailed, dbv1alpha1.ActionProvision,
+			"DB role %q creation failed: %s", role, err)
+
+		return err
+	}
+
+	logger.Info("Role is ready", "role", role, "created", roleCreated)
+
+	if roleCreated {
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeNormal,
+			dbv1alpha1.EventReasonRoleCreated, dbv1alpha1.ActionProvision,
+			"DB role created %q", role)
+	}
+
+	dbReconciliationResult, err := pg.ReconcileDatabase(ctx, database, role, owner)
+	if err != nil {
+		if errors.Is(err, postgres.ErrNotOwned) {
+			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+				dbv1alpha1.EventReasonAnotherDatabaseOwner, dbv1alpha1.ActionProvision,
+				"Database %q belongs to another owner: %s", database, err)
+
+			return reconcile.TerminalError(err)
+		}
+
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonDatabaseCreateFailed, dbv1alpha1.ActionProvision,
+			"Database %q creation failed: %s", database, err)
+
+		return err
+	}
+
+	logger.Info("Database is ready", "database", database,
+		"created", dbReconciliationResult.Created, "markAdded", dbReconciliationResult.MarkAdded)
+
+	if dbReconciliationResult.Created {
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeNormal,
+			dbv1alpha1.EventReasonDatabaseCreated, dbv1alpha1.ActionProvision,
+			"Database created %q", database)
+	}
+
+	err = postgres.VerifyLogin(ctx, creds.connectionURL)
+	if err != nil {
+		if errors.Is(err, postgres.ErrPasswordMismatch) {
+			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+				dbv1alpha1.EventReasonPasswordMismatch, dbv1alpha1.ActionVerifyLogin,
+				"Login failed: %s", err.Error())
+
+			return reconcile.TerminalError(err)
+		}
+
+		return err
+	}
+
+	logger.Info("Login is verified", "role", role)
+
+	return nil
 }
 
 func (r *PostgresDatabaseReconciler) cleanupResources(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, secretName string) error {
-	if pgdb.Spec.DeletionPolicy == dbv1alpha1.DeletionPolicyRetain {
+	switch pgdb.Spec.DeletionPolicy {
+	case dbv1alpha1.DeletionPolicyRetain:
 		return r.cleanupWithRetention(ctx, logger, pgdb, secretName)
-	}
 
-	return r.cleanupWithDeletion(ctx, logger, pgdb)
+	case dbv1alpha1.DeletionPolicyDelete:
+		return r.cleanupWithDeletion(ctx, logger, pgdb)
+
+	default:
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonUnknownDeletionPolicy, dbv1alpha1.ActionCleanup,
+			"Unknown deletion policy %q", pgdb.Spec.DeletionPolicy)
+
+		return reconcile.TerminalError(fmt.Errorf("%w: %q", errUnexpectedDeletionPolicy, pgdb.Spec.DeletionPolicy))
+	}
 }
 
 func (r *PostgresDatabaseReconciler) cleanupWithRetention(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, secretName string) error {
@@ -403,13 +532,25 @@ func (r *PostgresDatabaseReconciler) cleanupWithRetention(ctx context.Context, l
 		"deletionPolicy", pgdb.Spec.DeletionPolicy,
 		"database", pgdb.Spec.Database)
 
+	r.Recorder.Eventf(pgdb, nil, corev1.EventTypeNormal,
+		dbv1alpha1.EventReasonDBRetained, dbv1alpha1.ActionCleanup,
+		"Database %q and role %q retained", pgdb.Spec.Database, pgdb.Spec.Database)
+
 	secret := &corev1.Secret{}
 	err := r.Get(ctx, types.NamespacedName{
 		Namespace: pgdb.Namespace,
 		Name:      secretName,
 	}, secret)
 	if err != nil {
-		return client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+				dbv1alpha1.EventReasonSecretNotFound, dbv1alpha1.ActionCleanup,
+				"Secret %q not found. Possible reason: deleted outside the operator", secretName)
+
+			return nil
+		}
+
+		return err
 	}
 
 	hasRef := controllerutil.HasControllerReference(secret)
@@ -426,32 +567,83 @@ func (r *PostgresDatabaseReconciler) cleanupWithRetention(ctx context.Context, l
 	logger.Info("Secret retained",
 		"secret", secretName)
 
+	r.Recorder.Eventf(pgdb, secret, corev1.EventTypeNormal,
+		dbv1alpha1.EventReasonSecretRetained, dbv1alpha1.ActionCleanup,
+		"Secret %q retained", secretName)
+
 	return nil
 }
 
 func (r *PostgresDatabaseReconciler) cleanupWithDeletion(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase) error {
-	adminURL, err := r.getAdminURL(ctx, pgdb)
+	adminURL, err := r.getAdminURL(ctx, logger, pgdb, dbv1alpha1.ActionCleanup)
 	if err != nil {
 		return err
 	}
 
+	pg, err := r.postgresConnect(ctx, pgdb, adminURL, dbv1alpha1.ActionCleanup)
+	if err != nil {
+		return err
+	}
+	defer pg.Close()
+
+	role := pgdb.Spec.Database
+	database := pgdb.Spec.Database
 	owner := constructOwnerFromPGDB(pgdb)
 
-	isDeleted, err := postgres.CleanupRoleAndDatabase(ctx, adminURL, pgdb.Spec.Database, pgdb.Spec.Database, owner)
-	if err != nil {
-		if errors.Is(err, postgres.ErrNotOwned) {
-			// not owned object shouldn't block resource deletion.
-			logger.Info("DB drop skipped",
-				"reason", err.Error())
-			return nil
-		}
+	// not owned object shouldn't block resource deletion.
+	databaseDropped, err := pg.CleanupDatabase(ctx, database, role, owner)
+
+	switch {
+	case errors.Is(err, postgres.ErrNotOwned):
+		logger.Info("Database drop skipped", "reason", err.Error())
+
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeNormal,
+			dbv1alpha1.EventReasonDatabaseDropSkipped, dbv1alpha1.ActionCleanup,
+			"Database %q drop skipped: %s", pgdb.Spec.Database, postgres.ErrNotOwned.Error())
+
+	case err != nil:
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonDatabaseDropFailed, dbv1alpha1.ActionCleanup,
+			"Database %q drop failed: %s", pgdb.Spec.Database, err.Error())
 
 		return err
+
+	default:
+		logger.Info("Database cleanup finished", "database", database, "dropped", databaseDropped)
+
+		if databaseDropped {
+			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeNormal,
+				dbv1alpha1.EventReasonDatabaseDropped, dbv1alpha1.ActionCleanup,
+				"Database %q dropped", pgdb.Spec.Database)
+		}
 	}
 
-	logger.Info("DB cleanup finished",
-		"database", pgdb.Spec.Database,
-		"isDBDeleted", isDeleted)
+	roleDropped, err := pg.CleanupRole(ctx, role, owner)
+
+	switch {
+	case errors.Is(err, postgres.ErrNotOwned):
+		logger.Info("Role drop skipped", "reason", err.Error())
+
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeNormal,
+			dbv1alpha1.EventReasonRoleDropSkipped, dbv1alpha1.ActionCleanup,
+			"DB role %q drop skipped: %s", pgdb.Spec.Database, postgres.ErrNotOwned.Error())
+
+	case err != nil:
+		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonRoleDropFailed, dbv1alpha1.ActionCleanup,
+			"DB role %q drop failed: %s", pgdb.Spec.Database, err.Error())
+
+		return err
+
+	default:
+		logger.Info("Role cleanup finished", "role", role, "dropped", roleDropped)
+
+		if roleDropped {
+			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeNormal,
+				dbv1alpha1.EventReasonRoleDropped, dbv1alpha1.ActionCleanup,
+				"DB role %q dropped", pgdb.Spec.Database)
+		}
+	}
 
 	return nil
 }

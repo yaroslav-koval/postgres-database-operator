@@ -103,15 +103,15 @@ spec:
             properties:
               conditions:
                 description: |-
-                  conditions represent the current state of the PostgresDatabase resource.
-                  Each condition has a unique type and reflects the status of a specific aspect of the resource.
+                  conditions holds one condition, "Ready".
 
-                  Standard condition types include:
-                  - "Available": the resource is fully functional
-                  - "Progressing": the resource is being created or updated
-                  - "Degraded": the resource failed to reach or maintain its desired state
+                  - True, reason Provisioned: the role, the database and the connection Secret are ready.
+                  - False: the last reconcile failed. The reason is AdminSecretNotFound, IncorrectResource,
+                    PostgresConnection or ReconcileFailed, and the message holds the error.
+                  - Unknown, reason Reconciling: the first reconcile has started.
 
-                  The status of each condition is one of True, False, or Unknown.
+                  The condition is not updated while the object is being deleted.
+                  Failures during deletion are reported only as Events.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

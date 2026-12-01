@@ -30,6 +30,34 @@ const (
 	ReasonIncorrectResource   = "IncorrectResource"
 	ReasonPostgresConnection  = "PostgresConnection"
 	ReasonAdminSecretNotFound = "AdminSecretNotFound"
+
+	EventReasonDBRetained                      = "DBRetained"
+	EventReasonSecretNotFound                  = "SecretNotFound"
+	EventReasonSecretRetained                  = "SecretRetained"
+	EventReasonUnknownDeletionPolicy           = "UnknownDeletionPolicy"
+	EventReasonAdminSecretNotFound             = "AdminSecretNotFound"
+	EventReasonAdminSecretIncorrectKey         = "AdminSecretIncorrectKey"
+	EventReasonSecretIncorrectKey              = "SecretIncorrectKey"
+	EventReasonPostgresInvalidConnectionString = "InvalidConnectionString"
+	EventReasonPostgresConnectionFailed        = "PostgresConnectionFailed"
+	EventReasonDatabaseCreated                 = "DatabaseCreated"
+	EventReasonDatabaseCreateFailed            = "DatabaseCreateFailed"
+	EventReasonDatabaseDropSkipped             = "DatabaseDropSkipped"
+	EventReasonDatabaseDropFailed              = "DatabaseDropFailed"
+	EventReasonDatabaseDropped                 = "DatabaseDropped"
+	EventReasonRoleCreated                     = "RoleCreated"
+	EventReasonRoleCreateFailed                = "RoleCreateFailed"
+	EventReasonRoleDropSkipped                 = "RoleDropSkipped"
+	EventReasonRoleDropFailed                  = "RoleDropFailed"
+	EventReasonRoleDropped                     = "RoleDropped"
+	EventReasonSecretProvisioned               = "SecretProvisioned"
+	EventReasonPasswordMismatch                = "PasswordMismatch"
+	EventReasonAnotherRoleOwner                = "AnotherRoleOwner"
+	EventReasonAnotherDatabaseOwner            = "AnotherDatabaseOwner"
+
+	ActionProvision   = "Provision"
+	ActionVerifyLogin = "VerifyLogin"
+	ActionCleanup     = "Cleanup"
 )
 
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
@@ -97,15 +125,15 @@ type PostgresDatabaseStatus struct {
 	// For Kubernetes API conventions, see:
 	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
 
-	// conditions represent the current state of the PostgresDatabase resource.
-	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
+	// conditions holds one condition, "Ready".
 	//
-	// Standard condition types include:
-	// - "Available": the resource is fully functional
-	// - "Progressing": the resource is being created or updated
-	// - "Degraded": the resource failed to reach or maintain its desired state
+	// - True, reason Provisioned: the role, the database and the connection Secret are ready.
+	// - False: the last reconcile failed. The reason is AdminSecretNotFound, IncorrectResource,
+	//   PostgresConnection or ReconcileFailed, and the message holds the error.
+	// - Unknown, reason Reconciling: the first reconcile has started.
 	//
-	// The status of each condition is one of True, False, or Unknown.
+	// The condition is not updated while the object is being deleted.
+	// Failures during deletion are reported only as Events.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
