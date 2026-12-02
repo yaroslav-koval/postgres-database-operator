@@ -111,7 +111,7 @@ type DBReconciliationResult struct {
 
 // ReconcileDatabase creates the database owned by the role when it does not exist.
 // Created is true when it created the database.
-// MarkAdded is true when the database existed without a mark, owned by the role, and only the mark was added.
+// MarkAdded is true when the mark was written in this call.
 // Errors: ErrNotOwned when the database exists and belongs to another owner; any other error is a failed query.
 func (c *Client) ReconcileDatabase(ctx context.Context, database, role, owner string) (DBReconciliationResult, error) {
 	result, err := reconcileDatabase(ctx, c.conn, database, role, markPrefix+owner)
@@ -162,7 +162,9 @@ func createDatabase(ctx context.Context, conn *pgx.Conn, database, role, mark st
 		return DBReconciliationResult{}, err
 	}
 
-	return DBReconciliationResult{Created: true}, commentOnDatabase(ctx, conn, database, mark)
+	err = commentOnDatabase(ctx, conn, database, mark)
+
+	return DBReconciliationResult{Created: true, MarkAdded: err == nil}, err
 }
 
 func commentOnDatabase(ctx context.Context, conn *pgx.Conn, database, mark string) error {

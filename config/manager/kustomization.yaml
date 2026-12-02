@@ -5,4 +5,4 @@ kind: Kustomization
 images:
 - name: controller
   newName: postgres-database-operator
-  newTag: 20261201-210422
+  newTag: 20261202-160942
