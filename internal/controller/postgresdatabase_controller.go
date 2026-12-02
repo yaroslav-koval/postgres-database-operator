@@ -75,6 +75,7 @@ var (
 	errInvalidAdminURL          = errors.New("admin URL is not a valid URL")
 	errIncorrectSecretKey       = errors.New("incorrect secret key")
 	errUnexpectedDeletionPolicy = errors.New("unexpected DeletionPolicy")
+	errAdminServerChanged       = errors.New("admin secret points to another server than the connection secret")
 )
 
 var conditionReasons = []struct {
@@ -85,6 +86,7 @@ var conditionReasons = []struct {
 	{errSecretKeyNotFound, dbv1alpha1.ReasonIncorrectResource},
 	{errInvalidAdminURL, dbv1alpha1.ReasonIncorrectResource},
 	{errIncorrectSecretKey, dbv1alpha1.ReasonIncorrectResource},
+	{errAdminServerChanged, dbv1alpha1.ReasonIncorrectResource},
 	{postgres.ErrInvalidURL, dbv1alpha1.ReasonIncorrectResource},
 	{postgres.ErrConnect, dbv1alpha1.ReasonPostgresConnection},
 	{postgres.ErrNotOwned, dbv1alpha1.ReasonIncorrectResource},
@@ -331,6 +333,24 @@ func (r *PostgresDatabaseReconciler) reconcileDBSecret(ctx context.Context, logg
 			"Failed to get secret data: %s", err.Error())
 
 		return DBCredentials{}, err
+	}
+
+	same, err := postgres.SameServer(adminURL, creds.connectionURL)
+	if err != nil {
+		r.Recorder.Eventf(pgdb, secret, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonPostgresInvalidConnectionString, dbv1alpha1.ActionProvision,
+			"Invalid connection string")
+
+		return DBCredentials{}, err
+	}
+
+	if !same {
+		r.Recorder.Eventf(pgdb, secret, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonAdminServerChanged, dbv1alpha1.ActionProvision,
+			"Admin secret %q points to another server than connection secret %q",
+			pgdb.Spec.External.AdminSecretRef.Name, secret.Name)
+
+		return DBCredentials{}, reconcile.TerminalError(errAdminServerChanged)
 	}
 
 	return creds, nil

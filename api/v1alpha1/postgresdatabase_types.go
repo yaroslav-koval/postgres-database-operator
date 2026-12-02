@@ -37,6 +37,7 @@ const (
 	EventReasonUnknownDeletionPolicy           = "UnknownDeletionPolicy"
 	EventReasonAdminSecretNotFound             = "AdminSecretNotFound"
 	EventReasonAdminSecretIncorrectKey         = "AdminSecretIncorrectKey"
+	EventReasonAdminServerChanged              = "AdminServerChanged"
 	EventReasonSecretIncorrectKey              = "SecretIncorrectKey"
 	EventReasonPostgresInvalidConnectionString = "InvalidConnectionString"
 	EventReasonPostgresConnectionFailed        = "PostgresConnectionFailed"

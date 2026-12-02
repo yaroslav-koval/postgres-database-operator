@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -191,6 +192,41 @@ func VerifyLogin(ctx context.Context, connectionURL string) error {
 	closeConn(conn)
 
 	return nil
+}
+
+// SameServer reports whether both URLs point to the same single host and port.
+// A URL with several hosts is never the same server.
+// Errors: ErrInvalidURL when one of the URLs cannot be parsed.
+func SameServer(urlA, urlB string) (bool, error) {
+	a, err := pgconn.ParseConfig(urlA)
+	if err != nil {
+		return false, ErrInvalidURL
+	}
+
+	b, err := pgconn.ParseConfig(urlB)
+	if err != nil {
+		return false, ErrInvalidURL
+	}
+
+	if !singleHost(a) || !singleHost(b) {
+		return false, nil
+	}
+
+	return sameHost(a.Host, b.Host) && a.Port == b.Port, nil
+}
+
+func singleHost(config *pgconn.Config) bool {
+	for _, fallback := range config.Fallbacks {
+		if !sameHost(fallback.Host, config.Host) || fallback.Port != config.Port {
+			return false
+		}
+	}
+
+	return true
+}
+
+func sameHost(a, b string) bool {
+	return strings.EqualFold(strings.TrimSuffix(a, "."), strings.TrimSuffix(b, "."))
 }
 
 // CleanupDatabase drops the database and closes its open connections. It returns true when it dropped the database.
