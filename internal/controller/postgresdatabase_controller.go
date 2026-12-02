@@ -17,10 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 
 	"github.com/go-logr/logr"
@@ -35,6 +37,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -655,11 +659,74 @@ func constructOwnerFromPGDB(pgdb *dbv1alpha1.PostgresDatabase) string {
 	return pgdb.Namespace + "/" + pgdb.Name
 }
 
+const indexSecretName = ".spec.external.adminSecretRef.name"
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *PostgresDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &dbv1alpha1.PostgresDatabase{}, indexSecretName,
+		func(object client.Object) []string {
+			pgdb, ok := object.(*dbv1alpha1.PostgresDatabase)
+			if !ok {
+				return nil
+			}
+
+			if pgdb == nil || pgdb.Spec.External.AdminSecretRef.Name == "" {
+				return nil
+			}
+
+			return []string{pgdb.Spec.External.AdminSecretRef.Name}
+		},
+	); err != nil {
+		return err
+	}
+
+	watchesMappingFunc := func(ctx context.Context, object client.Object) []reconcile.Request {
+		var ls dbv1alpha1.PostgresDatabaseList
+
+		if err := r.List(ctx, &ls,
+			client.InNamespace(object.GetNamespace()), client.MatchingFields{indexSecretName: object.GetName()}); err != nil {
+			logf.FromContext(ctx).Error(err, "Failed to list PostgresDatabases")
+
+			return nil
+		}
+
+		rrs := make([]reconcile.Request, 0, len(ls.Items))
+
+		for _, item := range ls.Items {
+			rrs = append(rrs, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: item.Name, Namespace: item.Namespace},
+			})
+		}
+
+		return rrs
+	}
+
+	watchSecretPredicate := predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			objectOld, ok := e.ObjectOld.(*corev1.Secret)
+			if !ok {
+				return false
+			}
+
+			objectNew, ok := e.ObjectNew.(*corev1.Secret)
+			if !ok {
+				return false
+			}
+
+			return !maps.EqualFunc(objectOld.Data, objectNew.Data, bytes.Equal)
+		},
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&dbv1alpha1.PostgresDatabase{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Owns(&corev1.Secret{}).
+		Watches(
+			&corev1.Secret{},
+			// admin secret operations trigger pgdb.Reconcile()
+			handler.EnqueueRequestsFromMapFunc(watchesMappingFunc),
+			// to watch only "data" updates
+			builder.WithPredicates(watchSecretPredicate),
+		).
 		Named("postgresdatabase").
 		Complete(r)
 }
