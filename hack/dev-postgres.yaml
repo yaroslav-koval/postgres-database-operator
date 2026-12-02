@@ -36,6 +36,12 @@ spec:
                 secretKeyRef:
                   name: postgres-admin
                   key: password
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: data
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
