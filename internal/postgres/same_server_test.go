@@ -1,11 +1,16 @@
-package postgres
+package postgres_test
 
 import (
-	"errors"
 	"testing"
+
+	"github.com/onsi/gomega"
+
+	"github.com/yaroslav-koval/postgres-database-operator/internal/postgres"
 )
 
 func TestSameServer(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		name string
 		a    string
@@ -24,18 +29,16 @@ func TestSameServer(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := SameServer(tc.a, tc.b)
-			if err != nil {
-				t.Fatalf("SameServer() error = %v", err)
-			}
+			t.Parallel()
 
-			if got != tc.want {
-				t.Fatalf("SameServer() = %v, want %v", got, tc.want)
-			}
+			g := gomega.NewWithT(t)
+
+			got, err := postgres.SameServer(tc.a, tc.b)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(got).To(gomega.Equal(tc.want))
 		})
 	}
 
-	if _, err := SameServer("postgres://a:b@db.local:notaport/x", "postgres://c:d@db.local/app"); !errors.Is(err, ErrInvalidURL) {
-		t.Fatalf("SameServer() error = %v, want ErrInvalidURL", err)
-	}
+	_, err := postgres.SameServer("postgres://a:b@db.local:notaport/x", "postgres://c:d@db.local/app")
+	gomega.NewWithT(t).Expect(err).To(gomega.MatchError(postgres.ErrInvalidURL))
 }
