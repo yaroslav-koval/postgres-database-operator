@@ -7,14 +7,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
-	queryTimeout        = 2 * time.Second
-	invalidPasswordCode = "28P01"
-	markPrefix          = "postgres-database-operator: "
+	queryTimeout = 2 * time.Second
+	markPrefix   = "postgres-database-operator: "
 )
 
 var (
@@ -182,7 +182,7 @@ func VerifyLogin(ctx context.Context, connectionURL string) error {
 	if err != nil {
 		var pgErr *pgconn.PgError
 
-		if errors.As(err, &pgErr) && pgErr.Code == invalidPasswordCode {
+		if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.InvalidPassword {
 			return fmt.Errorf("verify login: %w", ErrPasswordMismatch)
 		}
 
