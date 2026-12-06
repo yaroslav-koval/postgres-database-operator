@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"net/url"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ const (
 	queryTimeout = 10 * time.Second
 	markPrefix   = "postgres-database-operator: "
 	rolePassword = "test"
+	closedPort   = "127.0.0.1:1"
 )
 
 func TestReconcileRoleCreatesRole(t *testing.T) {
@@ -294,4 +296,83 @@ func TestReconcileDatabaseNotOwned(t *testing.T) {
 			g.Expect(result).To(gomega.Equal(postgres.DBReconciliationResult{}))
 		})
 	}
+}
+
+func TestVerifyLogin(t *testing.T) {
+	t.Parallel()
+
+	client := connectAdmin(t)
+	database := testpostgres.UniqueName("login")
+	owner := "default/" + database
+
+	createOwnedDatabase(t, client, database, owner)
+
+	cases := []struct {
+		name          string
+		connectionURL string
+		wantErr       error
+	}{
+		{
+			name:          "credentials of the created role",
+			connectionURL: roleURL(t, database, rolePassword, ""),
+		},
+		{
+			name:          "wrong password",
+			connectionURL: roleURL(t, database, "wrong", ""),
+			wantErr:       postgres.ErrPasswordMismatch,
+		},
+		{
+			name:          "closed port",
+			connectionURL: roleURL(t, database, rolePassword, closedPort),
+			wantErr:       postgres.ErrConnect,
+		},
+		{
+			name:          "invalid URL",
+			connectionURL: "postgres://db.local:notaport/app",
+			wantErr:       postgres.ErrInvalidURL,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			g := gomega.NewWithT(t)
+
+			err := postgres.VerifyLogin(t.Context(), tc.connectionURL)
+
+			if tc.wantErr != nil {
+				g.Expect(err).To(gomega.MatchError(tc.wantErr))
+
+				return
+			}
+
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+		})
+	}
+}
+
+func createOwnedDatabase(t *testing.T, client *postgres.Client, database, owner string) {
+	t.Helper()
+
+	createOwnedRole(t, client, database, owner)
+
+	_, err := client.ReconcileDatabase(t.Context(), database, database, owner)
+	gomega.NewWithT(t).Expect(err).NotTo(gomega.HaveOccurred())
+}
+
+func roleURL(t *testing.T, role, password, host string) string {
+	t.Helper()
+
+	u, err := url.Parse(server.AdminURL())
+	gomega.NewWithT(t).Expect(err).NotTo(gomega.HaveOccurred())
+
+	u.User = url.UserPassword(role, password)
+	u.Path = "/" + role
+
+	if host != "" {
+		u.Host = host
+	}
+
+	return u.String()
 }
