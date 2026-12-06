@@ -148,3 +148,150 @@ func execSQL(t *testing.T, statement string) {
 	_, err = conn.Exec(ctx, statement)
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 }
+
+func TestReconcileDatabaseCreatesDatabase(t *testing.T) {
+	t.Parallel()
+
+	g := gomega.NewWithT(t)
+	client := connectAdmin(t)
+	database := testpostgres.UniqueName("db_created")
+	owner := "default/" + database
+
+	createOwnedRole(t, client, database, owner)
+
+	result, err := client.ReconcileDatabase(t.Context(), database, database, owner)
+
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(result).To(gomega.Equal(postgres.DBReconciliationResult{Created: true, MarkAdded: true}))
+
+	comment, dbOwner := databaseState(t, database)
+
+	g.Expect(comment).To(gomega.Equal(markPrefix + owner))
+	g.Expect(dbOwner).To(gomega.Equal(database))
+}
+
+func createOwnedRole(t *testing.T, client *postgres.Client, role, owner string) {
+	t.Helper()
+
+	_, err := client.ReconcileRole(t.Context(), role, rolePassword, owner)
+	gomega.NewWithT(t).Expect(err).NotTo(gomega.HaveOccurred())
+}
+
+func databaseState(t *testing.T, database string) (comment, owner string) {
+	t.Helper()
+
+	g := gomega.NewWithT(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), queryTimeout)
+
+	defer cancel()
+
+	conn, err := pgx.Connect(ctx, server.AdminURL())
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+
+	defer func() { _ = conn.Close(ctx) }()
+
+	var storedComment *string
+
+	err = conn.QueryRow(ctx,
+		`SELECT shobj_description(d.oid, 'pg_database'), r.rolname
+		 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+		 WHERE d.datname = $1`,
+		database).Scan(&storedComment, &owner)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "database %q not found", database)
+
+	if storedComment != nil {
+		comment = *storedComment
+	}
+
+	return comment, owner
+}
+
+func TestReconcileDatabaseRepeatedCall(t *testing.T) {
+	t.Parallel()
+
+	g := gomega.NewWithT(t)
+	client := connectAdmin(t)
+	database := testpostgres.UniqueName("db_repeated")
+	owner := "default/" + database
+
+	createOwnedRole(t, client, database, owner)
+
+	_, err := client.ReconcileDatabase(t.Context(), database, database, owner)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+
+	result, err := client.ReconcileDatabase(t.Context(), database, database, owner)
+
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(result).To(gomega.Equal(postgres.DBReconciliationResult{}))
+}
+
+func TestReconcileDatabaseMarksUnmarkedDatabaseOfTheRole(t *testing.T) {
+	t.Parallel()
+
+	g := gomega.NewWithT(t)
+	client := connectAdmin(t)
+	database := testpostgres.UniqueName("db_unmarked")
+	owner := "default/" + database
+
+	createOwnedRole(t, client, database, owner)
+	execSQL(t, "CREATE DATABASE "+pgx.Identifier{database}.Sanitize()+" OWNER "+pgx.Identifier{database}.Sanitize())
+
+	result, err := client.ReconcileDatabase(t.Context(), database, database, owner)
+
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(result).To(gomega.Equal(postgres.DBReconciliationResult{MarkAdded: true}))
+
+	comment, _ := databaseState(t, database)
+
+	g.Expect(comment).To(gomega.Equal(markPrefix + owner))
+}
+
+func TestReconcileDatabaseNotOwned(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		createDatabase func(t *testing.T, client *postgres.Client, database string)
+	}{
+		{
+			name: "database with the mark of another owner",
+			createDatabase: func(t *testing.T, client *postgres.Client, database string) {
+				t.Helper()
+
+				_, err := client.ReconcileDatabase(t.Context(), database, database, "default/another_owner")
+				gomega.NewWithT(t).Expect(err).NotTo(gomega.HaveOccurred())
+			},
+		},
+		{
+			name: "unmarked database of another role",
+			createDatabase: func(t *testing.T, _ *postgres.Client, database string) {
+				t.Helper()
+
+				anotherRole := pgx.Identifier{testpostgres.UniqueName("another_role")}.Sanitize()
+
+				execSQL(t, "CREATE ROLE "+anotherRole)
+				execSQL(t, "CREATE DATABASE "+pgx.Identifier{database}.Sanitize()+" OWNER "+anotherRole)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			g := gomega.NewWithT(t)
+			client := connectAdmin(t)
+			database := testpostgres.UniqueName("db_not_owned")
+			owner := "default/" + database
+
+			createOwnedRole(t, client, database, owner)
+			tc.createDatabase(t, client, database)
+
+			result, err := client.ReconcileDatabase(t.Context(), database, database, owner)
+
+			g.Expect(err).To(gomega.MatchError(postgres.ErrNotOwned))
+			g.Expect(result).To(gomega.Equal(postgres.DBReconciliationResult{}))
+		})
+	}
+}
