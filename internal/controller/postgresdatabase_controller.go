@@ -721,7 +721,22 @@ func (r *PostgresDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return rrs
 	}
 
-	watchSecretPredicate := predicate.Funcs{
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&dbv1alpha1.PostgresDatabase{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Owns(&corev1.Secret{}).
+		Watches(
+			&corev1.Secret{},
+			// admin secret operations trigger pgdb.Reconcile()
+			handler.EnqueueRequestsFromMapFunc(watchesMappingFunc),
+			// to watch only "data" updates
+			builder.WithPredicates(secretDataChangedPredicate()),
+		).
+		Named("postgresdatabase").
+		Complete(r)
+}
+
+func secretDataChangedPredicate() predicate.Funcs {
+	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			objectOld, ok := e.ObjectOld.(*corev1.Secret)
 			if !ok {
@@ -736,17 +751,4 @@ func (r *PostgresDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return !maps.EqualFunc(objectOld.Data, objectNew.Data, bytes.Equal)
 		},
 	}
-
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&dbv1alpha1.PostgresDatabase{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		Owns(&corev1.Secret{}).
-		Watches(
-			&corev1.Secret{},
-			// admin secret operations trigger pgdb.Reconcile()
-			handler.EnqueueRequestsFromMapFunc(watchesMappingFunc),
-			// to watch only "data" updates
-			builder.WithPredicates(watchSecretPredicate),
-		).
-		Named("postgresdatabase").
-		Complete(r)
 }
