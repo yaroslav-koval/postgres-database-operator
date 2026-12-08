@@ -59,7 +59,7 @@ var _ = ginkgo.Describe("PostgresDatabase controller", func() {
 		}).Should(gomega.Succeed())
 
 		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonAdminSecretNotFound)
-		expectWarning(ctx, pgdb, dbv1alpha1.EventReasonAdminSecretNotFound)
+		expectEvent(ctx, pgdb, corev1.EventTypeWarning, dbv1alpha1.EventReasonAdminSecretNotFound)
 		expectNoConnectionSecret(ctx, pgdb)
 	})
 
@@ -82,7 +82,7 @@ var _ = ginkgo.Describe("PostgresDatabase controller", func() {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonIncorrectResource)
-		expectWarning(ctx, pgdb, dbv1alpha1.EventReasonAdminSecretIncorrectKey)
+		expectEvent(ctx, pgdb, corev1.EventTypeWarning, dbv1alpha1.EventReasonAdminSecretIncorrectKey)
 		expectNoConnectionSecret(ctx, pgdb)
 	})
 })
@@ -110,9 +110,9 @@ func expectNotReady(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, reas
 	}).Should(gomega.Succeed())
 }
 
-func expectWarning(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, reason string) {
+func expectEvent(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, eventType, reason string) {
 	gomega.Eventually(ctx, func(g gomega.Gomega) {
-		g.Expect(warningEvents(ctx, g, pgdb, reason)).To(gomega.Not(gomega.BeEmpty()))
+		g.Expect(eventsOfType(ctx, g, pgdb, eventType, reason)).To(gomega.Not(gomega.BeEmpty()))
 	}).Should(gomega.Succeed())
 }
 
@@ -133,7 +133,9 @@ func getPostgresDatabase(ctx context.Context, g gomega.Gomega, pgdb *dbv1alpha1.
 	return got
 }
 
-func warningEvents(ctx context.Context, g gomega.Gomega, pgdb *dbv1alpha1.PostgresDatabase, reason string) []eventsv1.Event {
+func eventsOfType(
+	ctx context.Context, g gomega.Gomega, pgdb *dbv1alpha1.PostgresDatabase, eventType, reason string,
+) []eventsv1.Event {
 	list := &eventsv1.EventList{}
 
 	err := k8sClient.List(ctx, list, client.InNamespace(pgdb.Namespace))
@@ -142,7 +144,7 @@ func warningEvents(ctx context.Context, g gomega.Gomega, pgdb *dbv1alpha1.Postgr
 	var matched []eventsv1.Event
 
 	for _, e := range list.Items {
-		if e.Regarding.Name == pgdb.Name && e.Type == corev1.EventTypeWarning && e.Reason == reason {
+		if e.Regarding.Name == pgdb.Name && e.Type == eventType && e.Reason == reason {
 			matched = append(matched, e)
 		}
 	}

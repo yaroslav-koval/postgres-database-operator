@@ -18,9 +18,11 @@ package controller_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -38,13 +40,23 @@ import (
 
 	dbv1alpha1 "github.com/yaroslav-koval/postgres-database-operator/api/v1alpha1"
 	"github.com/yaroslav-koval/postgres-database-operator/internal/controller"
+	"github.com/yaroslav-koval/postgres-database-operator/internal/testpostgres"
 	// +kubebuilder:scaffold:imports
 )
+
+const postgresTimeout = 2 * time.Minute
+
+type suiteConfig struct {
+	Kubeconfig []byte `json:"kubeconfig"`
+	AdminURL   string `json:"adminURL"`
+}
 
 var (
 	suiteCtx, cancel = context.WithCancel(context.Background())
 	testEnv          *envtest.Environment
+	postgresServer   *testpostgres.Server
 	k8sClient        client.Client
+	postgresAdminURL string
 )
 
 func TestControllers(t *testing.T) {
@@ -74,9 +86,23 @@ var _ = ginkgo.SynchronizedBeforeSuite(func() []byte {
 	kubeconfig, err := user.KubeConfig()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-	return kubeconfig
-}, func(kubeconfig []byte) {
-	cfg, err := clientcmd.RESTConfigFromKubeConfig(kubeconfig)
+	ginkgo.By("starting Postgres")
+
+	startPostgres()
+
+	data, err := json.Marshal(suiteConfig{Kubeconfig: kubeconfig, AdminURL: postgresServer.AdminURL()})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	return data
+}, func(data []byte) {
+	var config suiteConfig
+
+	err := json.Unmarshal(data, &config)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	postgresAdminURL = config.AdminURL
+
+	cfg, err := clientcmd.RESTConfigFromKubeConfig(config.Kubeconfig)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	k8sClient, err = client.New(cfg, client.Options{Scheme: newScheme()})
@@ -89,6 +115,10 @@ var _ = ginkgo.SynchronizedAfterSuite(func() {}, func() {
 
 	err := testEnv.Stop()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	ginkgo.By("stopping Postgres")
+
+	stopPostgres()
 })
 
 func newScheme() *runtime.Scheme {
@@ -164,4 +194,24 @@ func startManager(cfg *rest.Config, scheme *runtime.Scheme) {
 		startErr := mgr.Start(suiteCtx)
 		gomega.Expect(startErr).NotTo(gomega.HaveOccurred())
 	}()
+}
+
+func startPostgres() {
+	ctx, cancelStart := context.WithTimeout(context.Background(), postgresTimeout)
+
+	defer cancelStart()
+
+	var err error
+
+	postgresServer, err = testpostgres.Start(ctx)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+}
+
+func stopPostgres() {
+	ctx, cancelStop := context.WithTimeout(context.Background(), postgresTimeout)
+
+	defer cancelStop()
+
+	err := postgresServer.Shutdown(ctx)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 }
