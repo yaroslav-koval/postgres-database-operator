@@ -14,76 +14,138 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package controller
+package controller_test
 
 import (
 	"context"
 
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
-	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/events"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	dbv1alpha1 "github.com/yaroslav-koval/postgres-database-operator/api/v1alpha1"
 )
 
-var _ = Describe("PostgresDatabase Controller", func() {
-	Context("When reconciling a resource", func() {
-		const (
-			resourceName      = "test-resource"
-			resourceNamespace = "default"
-		)
+var _ = ginkgo.Describe("PostgresDatabase controller", func() {
+	var namespace string
 
-		ctx := context.Background()
+	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-"}}
 
-		typeNamespacedName := types.NamespacedName{
-			Name:      resourceName,
-			Namespace: resourceNamespace,
+		err := k8sClient.Create(ctx, ns)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		namespace = ns.Name
+	})
+
+	ginkgo.It("reports a missing admin Secret and creates nothing", func(ctx ginkgo.SpecContext) {
+		pgdb := newPostgresDatabase(namespace, "missing-admin", "no-such-secret", "url")
+
+		err := k8sClient.Create(ctx, pgdb)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		gomega.Eventually(ctx, func(g gomega.Gomega) {
+			got := getPostgresDatabase(ctx, g, pgdb)
+
+			g.Expect(controllerutil.ContainsFinalizer(got, dbv1alpha1.APIGroup+"/finalizer")).To(gomega.BeTrue())
+		}).Should(gomega.Succeed())
+
+		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonAdminSecretNotFound)
+		expectWarning(ctx, pgdb, dbv1alpha1.EventReasonAdminSecretNotFound)
+		expectNoConnectionSecret(ctx, pgdb)
+	})
+
+	ginkgo.It("reports an incorrect admin Secret key and creates nothing", func(ctx ginkgo.SpecContext) {
+		adminSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "admin",
+				Namespace: namespace,
+				Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
+			},
+			StringData: map[string]string{"other": "value"},
 		}
-		postgresdatabase := &dbv1alpha1.PostgresDatabase{}
 
-		BeforeEach(func() {
-			By("creating the custom resource for the Kind PostgresDatabase")
-			err := k8sClient.Get(ctx, typeNamespacedName, postgresdatabase)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &dbv1alpha1.PostgresDatabase{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: resourceNamespace,
-					},
-					// TODO(user): Specify other spec details if needed.
-				}
-				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
-			}
-		})
+		err := k8sClient.Create(ctx, adminSecret)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
-			resource := &dbv1alpha1.PostgresDatabase{}
-			err := k8sClient.Get(ctx, typeNamespacedName, resource)
-			Expect(err).NotTo(HaveOccurred())
+		pgdb := newPostgresDatabase(namespace, "incorrect-key", adminSecret.Name, "url")
 
-			By("Cleanup the specific resource instance PostgresDatabase")
-			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
-		})
-		It("should successfully reconcile the resource", func() {
-			By("Reconciling the created resource")
-			controllerReconciler := &PostgresDatabaseReconciler{
-				Client:   k8sClient,
-				Scheme:   k8sClient.Scheme(),
-				Recorder: &events.FakeRecorder{},
-			}
+		err = k8sClient.Create(ctx, pgdb)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
-		})
+		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonIncorrectResource)
+		expectWarning(ctx, pgdb, dbv1alpha1.EventReasonAdminSecretIncorrectKey)
+		expectNoConnectionSecret(ctx, pgdb)
 	})
 })
+
+func newPostgresDatabase(namespace, name, adminSecretName, adminSecretKey string) *dbv1alpha1.PostgresDatabase {
+	return &dbv1alpha1.PostgresDatabase{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: dbv1alpha1.PostgresDatabaseSpec{
+			Database: "app_db",
+			External: dbv1alpha1.ExternalSpec{
+				AdminSecretRef: dbv1alpha1.SecretKeyRef{Name: adminSecretName, Key: adminSecretKey},
+			},
+		},
+	}
+}
+
+func expectNotReady(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, reason string) {
+	gomega.Eventually(ctx, func(g gomega.Gomega) {
+		got := getPostgresDatabase(ctx, g, pgdb)
+
+		ready := meta.FindStatusCondition(got.Status.Conditions, dbv1alpha1.ConditionReady)
+		g.Expect(ready).NotTo(gomega.BeNil())
+		g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
+		g.Expect(ready.Reason).To(gomega.Equal(reason))
+	}).Should(gomega.Succeed())
+}
+
+func expectWarning(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, reason string) {
+	gomega.Eventually(ctx, func(g gomega.Gomega) {
+		g.Expect(warningEvents(ctx, g, pgdb, reason)).To(gomega.Not(gomega.BeEmpty()))
+	}).Should(gomega.Succeed())
+}
+
+func expectNoConnectionSecret(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) {
+	connectionSecret := &corev1.Secret{}
+
+	err := k8sClient.Get(ctx, types.NamespacedName{Namespace: pgdb.Namespace, Name: pgdb.Name + "-connection"},
+		connectionSecret)
+	gomega.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+}
+
+func getPostgresDatabase(ctx context.Context, g gomega.Gomega, pgdb *dbv1alpha1.PostgresDatabase) *dbv1alpha1.PostgresDatabase {
+	got := &dbv1alpha1.PostgresDatabase{}
+
+	err := k8sClient.Get(ctx, client.ObjectKeyFromObject(pgdb), got)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+
+	return got
+}
+
+func warningEvents(ctx context.Context, g gomega.Gomega, pgdb *dbv1alpha1.PostgresDatabase, reason string) []eventsv1.Event {
+	list := &eventsv1.EventList{}
+
+	err := k8sClient.List(ctx, list, client.InNamespace(pgdb.Namespace))
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+
+	var matched []eventsv1.Event
+
+	for _, e := range list.Items {
+		if e.Regarding.Name == pgdb.Name && e.Type == corev1.EventTypeWarning && e.Reason == reason {
+			matched = append(matched, e)
+		}
+	}
+
+	return matched
+}
