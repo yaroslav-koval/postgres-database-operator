@@ -47,7 +47,7 @@ var _ = ginkgo.Describe("PostgresDatabase controller", func() {
 	})
 
 	ginkgo.It("reports a missing admin Secret and creates nothing", func(ctx ginkgo.SpecContext) {
-		pgdb := newPostgresDatabase(namespace, "missing-admin", "no-such-secret", "url")
+		pgdb := newPostgresDatabase(namespace, "missing-admin", "no-such-secret")
 
 		err := k8sClient.Create(ctx, pgdb)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -76,7 +76,7 @@ var _ = ginkgo.Describe("PostgresDatabase controller", func() {
 		err := k8sClient.Create(ctx, adminSecret)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-		pgdb := newPostgresDatabase(namespace, "incorrect-key", adminSecret.Name, "url")
+		pgdb := newPostgresDatabase(namespace, "incorrect-key", adminSecret.Name)
 
 		err = k8sClient.Create(ctx, pgdb)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -87,13 +87,13 @@ var _ = ginkgo.Describe("PostgresDatabase controller", func() {
 	})
 })
 
-func newPostgresDatabase(namespace, name, adminSecretName, adminSecretKey string) *dbv1alpha1.PostgresDatabase {
+func newPostgresDatabase(namespace, name, adminSecretName string) *dbv1alpha1.PostgresDatabase {
 	return &dbv1alpha1.PostgresDatabase{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: dbv1alpha1.PostgresDatabaseSpec{
 			Database: "app_db",
 			External: dbv1alpha1.ExternalSpec{
-				AdminSecretRef: dbv1alpha1.SecretKeyRef{Name: adminSecretName, Key: adminSecretKey},
+				AdminSecretRef: dbv1alpha1.SecretKeyRef{Name: adminSecretName, Key: "url"},
 			},
 		},
 	}
