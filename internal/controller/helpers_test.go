@@ -107,6 +107,19 @@ func getPostgresDatabase(ctx context.Context, g gomega.Gomega, pgdb *dbv1alpha1.
 	return got
 }
 
+func deletePostgresDatabase(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) {
+	err := k8sClient.Delete(ctx, pgdb)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+}
+
+func expectGone(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) {
+	gomega.Eventually(ctx, func(g gomega.Gomega) {
+		err := k8sClient.Get(ctx, client.ObjectKeyFromObject(pgdb), &dbv1alpha1.PostgresDatabase{})
+
+		g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+	}).Should(gomega.Succeed())
+}
+
 func expectNotReady(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, reason string) {
 	gomega.Eventually(ctx, func(g gomega.Gomega) {
 		got := getPostgresDatabase(ctx, g, pgdb)
