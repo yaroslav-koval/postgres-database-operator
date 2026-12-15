@@ -12,13 +12,7 @@ import (
 	"github.com/yaroslav-koval/postgres-database-operator/internal/postgres"
 )
 
-func (r *PostgresDatabaseReconciler) reconcileRoleAndDatabase(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, adminURL string, creds DBCredentials) error {
-	pg, err := r.postgresConnect(ctx, pgdb, adminURL, dbv1alpha1.ActionProvision)
-	if err != nil {
-		return err
-	}
-	defer pg.Close()
-
+func (r *PostgresDatabaseReconciler) reconcileRoleAndDatabase(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, pg *postgres.Client, creds DBCredentials) error {
 	role := pgdb.Spec.Database
 	database := pgdb.Spec.Database
 	owner := constructOwnerFromPGDB(pgdb)

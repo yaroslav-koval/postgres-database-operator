@@ -1,6 +1,8 @@
 package controller_test
 
 import (
+	"net/url"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 
@@ -11,7 +13,10 @@ import (
 	"github.com/yaroslav-koval/postgres-database-operator/internal/testpostgres"
 )
 
-const secretKeyPassword = "password"
+const (
+	secretKeyPassword  = "password"
+	wrongAdminPassword = "wrong-password"
+)
 
 var _ = ginkgo.Describe("PostgresDatabase admin and connection Secrets", func() {
 	var namespace string
@@ -32,21 +37,11 @@ var _ = ginkgo.Describe("PostgresDatabase admin and connection Secrets", func() 
 	})
 
 	ginkgo.It("reports an incorrect admin Secret key and creates nothing", func(ctx ginkgo.SpecContext) {
-		adminSecret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "admin",
-				Namespace: namespace,
-				Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
-			},
-			StringData: map[string]string{"other": "value"},
-		}
-
-		err := k8sClient.Create(ctx, adminSecret)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		adminSecret := createAdminSecret(ctx, namespace, map[string]string{"other": "value"})
 
 		pgdb := newPostgresDatabase(namespace, "incorrect-key", adminSecret.Name)
 
-		err = k8sClient.Create(ctx, pgdb)
+		err := k8sClient.Create(ctx, pgdb)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonIncorrectResource)
@@ -114,4 +109,65 @@ var _ = ginkgo.Describe("PostgresDatabase admin and connection Secrets", func() 
 		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonIncorrectResource)
 		expectEvent(ctx, pgdb, corev1.EventTypeWarning, dbv1alpha1.EventReasonAdminServerChanged)
 	})
+
+	ginkgo.It("recovers when the missing admin Secret is created", func(ctx ginkgo.SpecContext) {
+		pgdb := newPostgresDatabase(namespace, "recover-missing", adminSecretName)
+
+		pgdb.Spec.Database = testpostgres.UniqueName("recover_missing")
+
+		err := k8sClient.Create(ctx, pgdb)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonAdminSecretNotFound)
+
+		createAdminSecret(ctx, namespace, map[string]string{secretKeyURL: postgresAdminURL})
+
+		expectReady(ctx, pgdb)
+	})
+
+	ginkgo.It("recovers when the key is added to the admin Secret", func(ctx ginkgo.SpecContext) {
+		adminSecret := createAdminSecret(ctx, namespace, map[string]string{"other": "value"})
+
+		pgdb := newPostgresDatabase(namespace, "recover-key", adminSecret.Name)
+
+		pgdb.Spec.Database = testpostgres.UniqueName("recover_key")
+
+		err := k8sClient.Create(ctx, pgdb)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonIncorrectResource)
+
+		setAdminURL(ctx, pgdb, postgresAdminURL)
+
+		expectReady(ctx, pgdb)
+	})
+
+	ginkgo.DescribeTable("recovers when the admin Secret url is fixed after a failed connection",
+		func(ctx ginkgo.SpecContext, brokenURL func(adminURL string) string) {
+			pgdb := createPostgresDatabase(ctx, namespace, brokenURL(postgresAdminURL),
+				testpostgres.UniqueName("recover_url"))
+
+			expectNotReady(ctx, pgdb, dbv1alpha1.ReasonPostgresConnection)
+			expectNoConnectionSecret(ctx, pgdb)
+
+			setAdminURL(ctx, pgdb, postgresAdminURL)
+
+			expectReady(ctx, pgdb)
+
+			connectionSecret := getConnectionSecret(ctx, pgdb)
+
+			expectLoggedInAs(ctx, string(connectionSecret.Data[secretKeyURL]), pgdb.Spec.Database)
+		},
+		ginkgo.Entry("wrong port", withClosedPort),
+		ginkgo.Entry("wrong password", withWrongPassword),
+	)
 })
+
+func withWrongPassword(adminURL string) string {
+	parsed, err := url.Parse(adminURL)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	parsed.User = url.UserPassword(parsed.User.Username(), wrongAdminPassword)
+
+	return parsed.String()
+}

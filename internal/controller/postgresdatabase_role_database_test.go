@@ -64,6 +64,7 @@ var _ = ginkgo.Describe("PostgresDatabase role, database and login", func() {
 
 		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonPostgresConnection)
 		expectEvent(ctx, pgdb, corev1.EventTypeWarning, dbv1alpha1.EventReasonPostgresConnectionFailed)
+		expectNoConnectionSecret(ctx, pgdb)
 	})
 
 	ginkgo.It("reports a role that exists and is not owned by the object", func(ctx ginkgo.SpecContext) {

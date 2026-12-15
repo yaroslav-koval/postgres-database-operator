@@ -143,12 +143,18 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	pg, err := r.postgresConnect(ctx, pgdb, adminURL, dbv1alpha1.ActionProvision)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	defer pg.Close()
+
 	dbCreds, err := r.reconcileDBSecret(ctx, logger, pgdb, adminURL, secretName)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	if err = r.reconcileRoleAndDatabase(ctx, logger, pgdb, adminURL, dbCreds); err != nil {
+	if err = r.reconcileRoleAndDatabase(ctx, logger, pgdb, pg, dbCreds); err != nil {
 		return ctrl.Result{}, err
 	}
 

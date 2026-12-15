@@ -2,6 +2,7 @@ package controller_test
 
 import (
 	"context"
+	"net"
 	"net/url"
 	"time"
 
@@ -24,7 +25,8 @@ const (
 
 	secretKeyURL = "url"
 
-	provisionName = "provision"
+	provisionName   = "provision"
+	adminSecretName = "admin"
 
 	closedPortHost = "127.0.0.1:1"
 )
@@ -39,26 +41,32 @@ func createNamespace(ctx context.Context) string {
 }
 
 func createPostgresDatabase(ctx context.Context, namespace, adminURL, database string) *dbv1alpha1.PostgresDatabase {
-	adminSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "admin",
-			Namespace: namespace,
-			Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
-		},
-		StringData: map[string]string{secretKeyURL: adminURL},
-	}
-
-	err := k8sClient.Create(ctx, adminSecret)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	adminSecret := createAdminSecret(ctx, namespace, map[string]string{secretKeyURL: adminURL})
 
 	pgdb := newPostgresDatabase(namespace, provisionName, adminSecret.Name)
 
 	pgdb.Spec.Database = database
 
-	err = k8sClient.Create(ctx, pgdb)
+	err := k8sClient.Create(ctx, pgdb)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	return pgdb
+}
+
+func createAdminSecret(ctx context.Context, namespace string, data map[string]string) *corev1.Secret {
+	adminSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      adminSecretName,
+			Namespace: namespace,
+			Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
+		},
+		StringData: data,
+	}
+
+	err := k8sClient.Create(ctx, adminSecret)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	return adminSecret
 }
 
 func newPostgresDatabase(namespace, name, adminSecretName string) *dbv1alpha1.PostgresDatabase {
@@ -206,6 +214,10 @@ func execAdminSQL(ctx context.Context, statement string) {
 }
 
 func changeAdminServer(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) {
+	setAdminURL(ctx, pgdb, withOtherHost(postgresAdminURL))
+}
+
+func setAdminURL(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, adminURL string) {
 	adminSecret := &corev1.Secret{}
 
 	err := k8sClient.Get(ctx, types.NamespacedName{
@@ -216,7 +228,7 @@ func changeAdminServer(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) {
 
 	base := adminSecret.DeepCopy()
 
-	adminSecret.StringData = map[string]string{secretKeyURL: withClosedPort(postgresAdminURL)}
+	adminSecret.StringData = map[string]string{secretKeyURL: adminURL}
 
 	err = k8sClient.Patch(ctx, adminSecret, client.MergeFrom(base))
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -229,4 +241,21 @@ func withClosedPort(adminURL string) string {
 	parsed.Host = closedPortHost
 
 	return parsed.String()
+}
+
+func withOtherHost(adminURL string) string {
+	parsed, err := url.Parse(adminURL)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	parsed.Host = net.JoinHostPort(otherHostName(parsed.Hostname()), parsed.Port())
+
+	return parsed.String()
+}
+
+func otherHostName(host string) string {
+	if host == "localhost" {
+		return "127.0.0.1"
+	}
+
+	return "localhost"
 }
