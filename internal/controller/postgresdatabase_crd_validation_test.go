@@ -4,9 +4,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -14,12 +12,7 @@ var _ = ginkgo.Describe("PostgresDatabase validation", func() {
 	var namespace string
 
 	ginkgo.BeforeEach(func(ctx ginkgo.SpecContext) {
-		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-"}}
-
-		err := k8sClient.Create(ctx, ns)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-		namespace = ns.Name
+		namespace = createNamespace(ctx)
 	})
 
 	ginkgo.DescribeTable("rejects a database name outside the pattern",
