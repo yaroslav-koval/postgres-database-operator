@@ -23,6 +23,8 @@ const (
 
 	secretKeyURL      = "url"
 	secretKeyPassword = "password"
+
+	provisionName = "provision"
 )
 
 var _ = ginkgo.Describe("PostgresDatabase provisioning", func() {
@@ -38,7 +40,7 @@ var _ = ginkgo.Describe("PostgresDatabase provisioning", func() {
 	})
 
 	ginkgo.It("provisions the role, the database and the connection Secret", func(ctx ginkgo.SpecContext) {
-		pgdb := createPostgresDatabase(ctx, namespace)
+		pgdb := createPostgresDatabase(ctx, namespace, postgresAdminURL, testpostgres.UniqueName("provision"))
 
 		ready := expectReady(ctx, pgdb)
 		connectionSecret := getConnectionSecret(ctx, pgdb)
@@ -54,7 +56,7 @@ var _ = ginkgo.Describe("PostgresDatabase provisioning", func() {
 	})
 
 	ginkgo.It("changes nothing on a second reconcile", func(ctx ginkgo.SpecContext) {
-		pgdb := createPostgresDatabase(ctx, namespace)
+		pgdb := createPostgresDatabase(ctx, namespace, postgresAdminURL, testpostgres.UniqueName("provision"))
 
 		ready := expectReady(ctx, pgdb)
 		secretBefore := getConnectionSecret(ctx, pgdb)
@@ -62,12 +64,7 @@ var _ = ginkgo.Describe("PostgresDatabase provisioning", func() {
 		expectEvent(ctx, pgdb, corev1.EventTypeNormal, dbv1alpha1.EventReasonRoleCreated)
 		expectEvent(ctx, pgdb, corev1.EventTypeNormal, dbv1alpha1.EventReasonDatabaseCreated)
 
-		base := ready.DeepCopy()
-
-		ready.Spec.DeletionPolicy = dbv1alpha1.DeletionPolicyRetain
-
-		err := k8sClient.Patch(ctx, ready, client.MergeFrom(base))
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		triggerReconcile(ctx, ready)
 
 		expectReconciledGeneration(ctx, pgdb)
 
@@ -90,22 +87,22 @@ var _ = ginkgo.Describe("PostgresDatabase provisioning", func() {
 	})
 })
 
-func createPostgresDatabase(ctx context.Context, namespace string) *dbv1alpha1.PostgresDatabase {
+func createPostgresDatabase(ctx context.Context, namespace, adminURL, database string) *dbv1alpha1.PostgresDatabase {
 	adminSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "admin",
 			Namespace: namespace,
 			Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
 		},
-		StringData: map[string]string{secretKeyURL: postgresAdminURL},
+		StringData: map[string]string{secretKeyURL: adminURL},
 	}
 
 	err := k8sClient.Create(ctx, adminSecret)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-	pgdb := newPostgresDatabase(namespace, "provision", adminSecret.Name)
+	pgdb := newPostgresDatabase(namespace, provisionName, adminSecret.Name)
 
-	pgdb.Spec.Database = testpostgres.UniqueName("provision")
+	pgdb.Spec.Database = database
 
 	err = k8sClient.Create(ctx, pgdb)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -156,6 +153,15 @@ func expectLoggedInAs(ctx context.Context, connectionURL, database string) {
 
 	gomega.Expect(user).To(gomega.Equal(database))
 	gomega.Expect(currentDatabase).To(gomega.Equal(database))
+}
+
+func triggerReconcile(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) {
+	changed := pgdb.DeepCopy()
+
+	changed.Spec.DeletionPolicy = dbv1alpha1.DeletionPolicyRetain
+
+	err := k8sClient.Patch(ctx, changed, client.MergeFrom(pgdb))
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 }
 
 func expectReconciledGeneration(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) {
