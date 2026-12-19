@@ -67,36 +67,50 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 test-controller-parallel: setup-envtest ## Run the controller specs in parallel with the race detector through the Ginkgo CLI.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go run github.com/onsi/ginkgo/v2/ginkgo -p -race -v ./internal/controller/
 
-# TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
-# The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
-# kubectl kuberc is disabled by default for test isolation; enable with:
-# - KUBECTL_KUBERC=true
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
 KIND_CLUSTER ?= postgres-database-operator-test-e2e
+E2E_KUBECONFIG ?= $(LOCALBIN)/e2e.kubeconfig
+KEEP_CLUSTER ?= false
 
 .PHONY: setup-test-e2e
-setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
+setup-test-e2e: ## Create the Kind cluster for e2e tests if missing and write its access to bin/e2e.kubeconfig
 	@command -v $(KIND) >/dev/null 2>&1 || { \
 		echo "Kind is not installed. Please install Kind manually."; \
 		exit 1; \
 	}
+	@mkdir -p "$(LOCALBIN)"
 	@case "$$($(KIND) get clusters)" in \
 		*"$(KIND_CLUSTER)"*) \
-			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
+			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Refreshing $(E2E_KUBECONFIG)."; \
+			$(KIND) export kubeconfig --name $(KIND_CLUSTER) --kubeconfig "$(E2E_KUBECONFIG)" ;; \
 		*) \
 			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
+			$(KIND) create cluster --name $(KIND_CLUSTER) --kubeconfig "$(E2E_KUBECONFIG)" ;; \
 	esac
 
+.PHONY: deploy-test-e2e
+deploy-test-e2e: kustomize ## Load the image into the e2e Kind cluster, deploy the operator and wait for the rollout
+	$(KIND) load docker-image $(IMG) --name $(KIND_CLUSTER)
+	"$(KUSTOMIZE)" build config/e2e | sed 's|controller:latest|$(IMG)|' | "$(KUBECTL)" --kubeconfig "$(E2E_KUBECONFIG)" apply -f -
+	"$(KUBECTL)" --kubeconfig "$(E2E_KUBECONFIG)" -n postgres-database-operator-system rollout status deployment/postgres-database-operator-controller-manager --timeout=2m
+
+.PHONY: run-test-e2e
+run-test-e2e: ## Run only the e2e Go tests against the ready e2e cluster
+	go run github.com/onsi/ginkgo/v2/ginkgo -p -race -v --tags=e2e ./test/e2e/
+
 .PHONY: test-e2e
-test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
-	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v
-	$(MAKE) cleanup-test-e2e
+test-e2e: manifests generate fmt vet ## Run the e2e tests in a new Kind cluster. KEEP_CLUSTER=true keeps the cluster and the images afterwards.
+	@set -e; \
+	tag=postgres-database-operator:$$(date +%Y%m%d-%H%M%S); \
+	trap '[ "$(KEEP_CLUSTER)" = true ] || $(MAKE) cleanup-test-e2e cleanup-images' EXIT; \
+	$(MAKE) cleanup-test-e2e; \
+	$(MAKE) setup-test-e2e; \
+	$(MAKE) docker-build IMG=$$tag; \
+	$(MAKE) deploy-test-e2e IMG=$$tag; \
+	$(MAKE) run-test-e2e IMG=$$tag
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
-	@$(KIND) delete cluster --name $(KIND_CLUSTER)
+	@$(KIND) delete cluster --name $(KIND_CLUSTER) --kubeconfig "$(E2E_KUBECONFIG)"
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -132,6 +146,11 @@ docker-build: ## Build docker image with the manager.
 .PHONY: docker-push
 docker-push: ## Load docker image with the manager into minikube.
 	minikube image load ${IMG}
+
+.PHONY: cleanup-images
+cleanup-images: ## Delete all operator images from the local Docker.
+	@images="$$($(CONTAINER_TOOL) images --filter reference='postgres-database-operator:*' --format '{{.Repository}}:{{.Tag}}')"; \
+	[ -z "$$images" ] || $(CONTAINER_TOOL) rmi $$images
 
 # PLATFORMS defines the target platforms for the manager image be built to provide support to multiple
 # architectures. (i.e. make docker-buildx IMG=myregistry/mypoperator:0.0.1). To use this option you need to:

@@ -1,0 +1,13 @@
+resources:
+- ../default
+
+patches:
+- target:
+    kind: Namespace
+  patch: |-
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: operator-namespace
+      labels:
+        pod-security.kubernetes.io/enforce: restricted
