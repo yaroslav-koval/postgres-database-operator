@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -34,6 +36,9 @@ const (
 	psqlImage            = "postgres:17"
 	adminSecretName      = "postgres-admin"
 	adminSecretNamespace = "default"
+
+	operatorDeployment   = "postgres-database-operator-controller-manager"
+	operatorStartTimeout = 2 * time.Minute
 )
 
 func getOperatorPod(ctx context.Context) (*corev1.Pod, error) {
@@ -170,9 +175,19 @@ func copyAdminSecret(ctx context.Context, namespace string) {
 func createPostgresDatabase(
 	ctx context.Context, namespace string, policy dbv1alpha1.DeletionPolicy,
 ) *dbv1alpha1.PostgresDatabase {
+	pgdb := createPostgresDatabaseWithoutWait(ctx, namespace, policy)
+
+	waitPostgresDatabaseReady(ctx, pgdb)
+
+	return pgdb
+}
+
+func createPostgresDatabaseWithoutWait(
+	ctx context.Context, namespace string, policy dbv1alpha1.DeletionPolicy,
+) *dbv1alpha1.PostgresDatabase {
 	pgdb := &dbv1alpha1.PostgresDatabase{
-		Name:      "app",
-		Namespace: namespace,
+		GenerateName: "app-",
+		Namespace:    namespace,
 		Spec: dbv1alpha1.PostgresDatabaseSpec{
 			Database:       "e2e_" + rand.String(8),
 			DeletionPolicy: policy,
@@ -187,13 +202,15 @@ func createPostgresDatabase(
 
 	deleteAndWaitGoneAfterTest(pgdb)
 
+	return pgdb
+}
+
+func waitPostgresDatabaseReady(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) {
 	gomega.Eventually(ctx, func(g gomega.Gomega) {
 		getErr := k8sClient.Get(ctx, client.ObjectKeyFromObject(pgdb), pgdb)
 		g.Expect(getErr).NotTo(gomega.HaveOccurred())
 		g.Expect(meta.IsStatusConditionTrue(pgdb.Status.Conditions, dbv1alpha1.ConditionReady)).To(gomega.BeTrue())
 	}).Should(gomega.Succeed())
-
-	return pgdb
 }
 
 func deleteAndWaitGoneAfterTest(obj client.Object) {
@@ -279,4 +296,45 @@ func runPsql(ctx context.Context, namespace, secretName, sql string) corev1.PodP
 	}).Should(gomega.Succeed())
 
 	return pod.Status.Phase
+}
+
+func restoreOperatorAfterTest() {
+	ginkgo.DeferCleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), operatorStartTimeout)
+
+		defer cancel()
+
+		scaleOperator(ctx, 1)
+	})
+}
+
+func scaleOperator(ctx context.Context, replicas int32) {
+	deployment := &appsv1.Deployment{}
+
+	err := k8sClient.Get(ctx, client.ObjectKey{Namespace: operatorNamespace, Name: operatorDeployment}, deployment)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	deployment.Spec.Replicas = &replicas
+
+	err = k8sClient.Update(ctx, deployment)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	gomega.Eventually(ctx, func(g gomega.Gomega) {
+		pods := &corev1.PodList{}
+
+		listErr := k8sClient.List(ctx, pods,
+			client.InNamespace(operatorNamespace),
+			client.MatchingLabels{"control-plane": "controller-manager"})
+		g.Expect(listErr).NotTo(gomega.HaveOccurred())
+
+		if replicas == 0 {
+			g.Expect(pods.Items).To(gomega.BeEmpty(), "no operator Pod may exist after the scale to 0")
+
+			return
+		}
+
+		g.Expect(pods.Items).To(gomega.HaveLen(1))
+		g.Expect(podReady(&pods.Items[0])).To(gomega.BeTrue(),
+			"operator Pod %s must be Ready", pods.Items[0].Name)
+	}).Should(gomega.Succeed())
 }
