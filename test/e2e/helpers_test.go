@@ -19,7 +19,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	dbv1alpha1 "github.com/yaroslav-koval/postgres-database-operator/api/v1alpha1"
 )
@@ -349,48 +348,4 @@ func waitNamespaceGone(ctx context.Context, name string) {
 		getErr := k8sClient.Get(ctx, client.ObjectKey{Name: name}, &corev1.Namespace{})
 		g.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue())
 	}).Should(gomega.Succeed(), "namespace %s must be deleted", name)
-}
-
-func deleteSecretAndWaitGone(ctx context.Context, namespace, name string) {
-	secret := &corev1.Secret{Name: name, Namespace: namespace}
-
-	err := k8sClient.Delete(ctx, secret)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-	gomega.Eventually(ctx, func(g gomega.Gomega) {
-		getErr := k8sClient.Get(ctx, client.ObjectKeyFromObject(secret), secret)
-		g.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue())
-	}).Should(gomega.Succeed(), "Secret %s/%s must be deleted", namespace, name)
-}
-
-func removeFinalizer(ctx context.Context, obj client.Object, finalizer string) {
-	gomega.Eventually(ctx, func(g gomega.Gomega) {
-		getErr := k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)
-		if getErr != nil {
-			g.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue())
-
-			return
-		}
-
-		controllerutil.RemoveFinalizer(obj, finalizer)
-
-		updateErr := k8sClient.Update(ctx, obj)
-		if updateErr != nil {
-			g.Expect(apierrors.IsNotFound(updateErr)).To(gomega.BeTrue())
-		}
-	}).Should(gomega.Succeed())
-}
-
-func namespaceCondition(
-	namespace *corev1.Namespace, conditionType corev1.NamespaceConditionType,
-) *corev1.NamespaceCondition {
-	index := slices.IndexFunc(namespace.Status.Conditions, func(c corev1.NamespaceCondition) bool {
-		return c.Type == conditionType
-	})
-
-	if index < 0 {
-		return nil
-	}
-
-	return &namespace.Status.Conditions[index]
 }
