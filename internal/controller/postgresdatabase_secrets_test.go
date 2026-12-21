@@ -82,11 +82,9 @@ var _ = ginkgo.Describe("PostgresDatabase admin and connection Secrets", func() 
 
 	ginkgo.It("reports an existing connection Secret without the url key", func(ctx ginkgo.SpecContext) {
 		connectionSecret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      provisionName + "-connection",
-				Namespace: namespace,
-				Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
-			},
+			Name:       provisionName + "-connection",
+			Namespace:  namespace,
+			Labels:     map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
 			StringData: map[string]string{"other": "value"},
 		}
 

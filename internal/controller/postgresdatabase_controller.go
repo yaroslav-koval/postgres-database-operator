@@ -28,7 +28,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -44,9 +43,10 @@ import (
 	"github.com/yaroslav-koval/postgres-database-operator/internal/postgres"
 )
 
-// PostgresDatabaseReconciler reconciles a PostgresDatabase object
+// PostgresDatabaseReconciler reconciles a PostgresDatabase object.
 type PostgresDatabaseReconciler struct {
 	client.Client
+
 	Scheme   *runtime.Scheme
 	Recorder events.EventRecorder
 }
@@ -75,7 +75,7 @@ var (
 	errAdminServerChanged       = errors.New("admin secret points to another server than the connection secret")
 )
 
-var conditionReasons = []struct {
+var conditionReasons = []struct { //nolint:gochecknoglobals // read-only lookup table
 	err             error
 	conditionReason string
 }{
@@ -108,10 +108,13 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	logger := logf.FromContext(ctx)
 
 	logger.Info("Reconciliation started", "name", req.NamespacedName)
+
 	defer logger.Info("Reconciliation finished", "name", req.NamespacedName)
 
 	pgdb := &dbv1alpha1.PostgresDatabase{}
-	if err := r.Get(ctx, req.NamespacedName, pgdb); err != nil {
+
+	err = r.Get(ctx, req.NamespacedName, pgdb)
+	if err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -121,11 +124,13 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, r.cleanupAndRemoveFinalizer(ctx, logger, pgdb, secretName)
 	}
 
-	if err := r.reconcileFinalizer(ctx, logger, pgdb); err != nil {
+	err = r.reconcileFinalizer(ctx, logger, pgdb)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	if err := r.reconcileInitialStatus(ctx, pgdb); err != nil {
+	err = r.reconcileInitialStatus(ctx, pgdb)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -190,6 +195,7 @@ func (r *PostgresDatabaseReconciler) reconcileStatus(
 			Reason:             conditionReason(reconcileErr),
 			Message:            reconcileErr.Error(),
 		})
+
 		if !isUpdated {
 			return nil
 		}
@@ -208,6 +214,7 @@ func (r *PostgresDatabaseReconciler) reconcileStatus(
 		Reason:             dbv1alpha1.ReasonProvisioned,
 		Message:            "Database and role are ready",
 	})
+
 	if !isUpdated {
 		return nil
 	}
@@ -240,6 +247,7 @@ func (r *PostgresDatabaseReconciler) postgresConnect(ctx context.Context, pgdb *
 			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
 				dbv1alpha1.EventReasonPostgresInvalidConnectionString, eventAction,
 				"Invalid admin connection string")
+
 		default:
 			r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
 				dbv1alpha1.EventReasonPostgresConnectionFailed, eventAction,
@@ -263,6 +271,7 @@ func (r *PostgresDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &dbv1alpha1.PostgresDatabase{}, indexSecretName,
 		func(object client.Object) []string {
 			pgdb, ok := object.(*dbv1alpha1.PostgresDatabase)
+
 			if !ok {
 				return nil
 			}
@@ -291,7 +300,8 @@ func (r *PostgresDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 		for _, item := range ls.Items {
 			rrs = append(rrs, reconcile.Request{
-				NamespacedName: types.NamespacedName{Name: item.Name, Namespace: item.Namespace},
+				Name:      item.Name,
+				Namespace: item.Namespace,
 			})
 		}
 
@@ -316,11 +326,13 @@ func secretChangedPredicate() predicate.Funcs {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			objectOld, ok := e.ObjectOld.(*corev1.Secret)
+
 			if !ok {
 				return false
 			}
 
 			objectNew, ok := e.ObjectNew.(*corev1.Secret)
+
 			if !ok {
 				return false
 			}

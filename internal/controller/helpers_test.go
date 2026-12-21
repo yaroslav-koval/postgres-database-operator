@@ -32,7 +32,7 @@ const (
 )
 
 func createNamespace(ctx context.Context) string {
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-"}}
+	ns := &corev1.Namespace{GenerateName: "test-"}
 
 	err := k8sClient.Create(ctx, ns)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -59,11 +59,9 @@ func createAdminSecret(ctx context.Context, namespace string, data map[string]st
 
 func createNamedAdminSecret(ctx context.Context, namespace, name string, data map[string]string) *corev1.Secret {
 	adminSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-			Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
-		},
+		Name:       name,
+		Namespace:  namespace,
+		Labels:     map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
 		StringData: data,
 	}
 
@@ -75,7 +73,8 @@ func createNamedAdminSecret(ctx context.Context, namespace, name string, data ma
 
 func newPostgresDatabase(namespace, name, adminSecretName string) *dbv1alpha1.PostgresDatabase {
 	return &dbv1alpha1.PostgresDatabase{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Name:      name,
+		Namespace: namespace,
 		Spec: dbv1alpha1.PostgresDatabaseSpec{
 			Database: "app_db",
 			External: dbv1alpha1.ExternalSpec{

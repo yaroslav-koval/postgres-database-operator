@@ -33,7 +33,7 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: PostgresDatabase is the Schema for the postgresdatabases API
+        description: PostgresDatabase is the Schema for the postgresdatabases API.
         properties:
           apiVersion:
             description: |-

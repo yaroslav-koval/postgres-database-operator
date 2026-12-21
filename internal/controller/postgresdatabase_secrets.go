@@ -10,7 +10,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -124,6 +123,7 @@ func adminSecretFinalizerName(pgdb *dbv1alpha1.PostgresDatabase) string {
 
 func (r *PostgresDatabaseReconciler) adminURLFromSecret(logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, secret *corev1.Secret, eventAction string) (string, error) {
 	adminURL, ok := secret.Data[pgdb.Spec.External.AdminSecretRef.Key]
+
 	if !ok {
 		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,
 			dbv1alpha1.EventReasonAdminSecretIncorrectKey, eventAction,
@@ -221,16 +221,16 @@ func (r *PostgresDatabaseReconciler) desiredConnectionSecret(pgdb *dbv1alpha1.Po
 
 	username := pgdb.Spec.Database
 	pwd := rand.Text()
+
 	u.User = url.UserPassword(username, pwd)
 	u.Path = "/" + pgdb.Spec.Database
+
 	connectionURL := u.String()
 
 	secret := &corev1.Secret{
-		ObjectMeta: ctrl.ObjectMeta{
-			Name:      secretName,
-			Namespace: pgdb.Namespace,
-			Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
-		},
+		Name:      secretName,
+		Namespace: pgdb.Namespace,
+		Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
 		StringData: map[string]string{
 			connectionSecretKeyURL:      connectionURL,
 			connectionSecretKeyUsername: username,
@@ -259,11 +259,13 @@ func (r *PostgresDatabaseReconciler) addOwnershipToSecret(ctx context.Context, p
 
 func credentialsFromSecret(secret *corev1.Secret) (DBCredentials, error) {
 	connectionURL, ok := secret.Data[connectionSecretKeyURL]
+
 	if !ok {
 		return DBCredentials{}, fmt.Errorf("%w: %q", errIncorrectSecretKey, connectionSecretKeyURL)
 	}
 
 	pwd, ok := secret.Data[connectionSecretKeyPassword]
+
 	if !ok {
 		return DBCredentials{}, fmt.Errorf("%w: %q", errIncorrectSecretKey, connectionSecretKeyPassword)
 	}

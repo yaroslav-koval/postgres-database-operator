@@ -69,7 +69,7 @@ const (
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
-// PostgresDatabaseSpec defines the desired state of PostgresDatabase
+// PostgresDatabaseSpec defines the desired state of PostgresDatabase.
 type PostgresDatabaseSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
@@ -94,6 +94,7 @@ type PostgresDatabaseSpec struct {
 	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
 }
 
+// DeletionPolicy says what happens to the database when the object is deleted.
 // +k8s:enum
 type DeletionPolicy string
 
@@ -158,7 +159,7 @@ type PostgresDatabaseStatus struct {
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].status`
 // +kubebuilder:printcolumn:name="Reason",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=='Ready')].reason`
 
-// PostgresDatabase is the Schema for the postgresdatabases API
+// PostgresDatabase is the Schema for the postgresdatabases API.
 type PostgresDatabase struct {
 	metav1.TypeMeta `json:",inline"`
 
@@ -177,16 +178,18 @@ type PostgresDatabase struct {
 
 // +kubebuilder:object:root=true
 
-// PostgresDatabaseList contains a list of PostgresDatabase
+// PostgresDatabaseList contains a list of PostgresDatabase.
 type PostgresDatabaseList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitzero"`
-	Items           []PostgresDatabase `json:"items"`
+
+	Items []PostgresDatabase `json:"items"`
 }
 
 func init() {
 	SchemeBuilder.Register(func(s *runtime.Scheme) error {
 		s.AddKnownTypes(SchemeGroupVersion, &PostgresDatabase{}, &PostgresDatabaseList{})
+
 		return nil
 	})
 }

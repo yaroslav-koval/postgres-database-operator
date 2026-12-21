@@ -160,7 +160,7 @@ linters:
     exhaustive:
       check:
         - switch
-        - map
+        - mapliteral
 
     funcorder:
       struct-method: false
@@ -274,6 +274,8 @@ linters:
     rules:
       - path: api/*
         linters:
+          - gochecknoglobals
+          - gochecknoinits
           - lll
       - path: internal/*
         linters:

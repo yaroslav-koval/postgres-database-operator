@@ -198,7 +198,8 @@ func createRetainedPostgresDatabase(ctx context.Context, namespace, database str
 
 func deleteAdminSecret(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) {
 	adminSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: pgdb.Namespace, Name: pgdb.Spec.External.AdminSecretRef.Name},
+		Namespace: pgdb.Namespace,
+		Name:      pgdb.Spec.External.AdminSecretRef.Name,
 	}
 
 	err := k8sClient.Delete(ctx, adminSecret)

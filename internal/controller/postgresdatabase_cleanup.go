@@ -89,6 +89,7 @@ func (r *PostgresDatabaseReconciler) cleanupWithRetention(ctx context.Context, l
 		"Database %q and role %q retained", pgdb.Spec.Database, pgdb.Spec.Database)
 
 	secret := &corev1.Secret{}
+
 	err := r.Get(ctx, types.NamespacedName{
 		Namespace: pgdb.Namespace,
 		Name:      secretName,
@@ -106,6 +107,7 @@ func (r *PostgresDatabaseReconciler) cleanupWithRetention(ctx context.Context, l
 	}
 
 	hasRef := controllerutil.HasControllerReference(secret)
+
 	if hasRef {
 		if err = controllerutil.RemoveControllerReference(pgdb, secret, r.Scheme); err != nil {
 			return err

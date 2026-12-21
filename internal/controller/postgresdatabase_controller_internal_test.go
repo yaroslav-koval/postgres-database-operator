@@ -163,8 +163,10 @@ func newTestReconciler(t *testing.T) (*PostgresDatabaseReconciler, *events.FakeR
 
 func newTestPGDB() *dbv1alpha1.PostgresDatabase {
 	return &dbv1alpha1.PostgresDatabase{
-		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "team-a", UID: "pgdb-uid"},
-		Spec:       dbv1alpha1.PostgresDatabaseSpec{Database: testDatabase},
+		Name:      "app",
+		Namespace: "team-a",
+		UID:       "pgdb-uid",
+		Spec:      dbv1alpha1.PostgresDatabaseSpec{Database: testDatabase},
 	}
 }
 
@@ -204,8 +206,8 @@ func TestSecretChangedPredicateUpdate(t *testing.T) {
 			name:      "same data and a new annotation",
 			objectOld: &corev1.Secret{Data: data},
 			objectNew: &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"test": "1"}},
-				Data:       data,
+				Annotations: map[string]string{"test": "1"},
+				Data:        data,
 			},
 			want: false,
 		},
