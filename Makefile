@@ -61,11 +61,7 @@ vet: ## Run go vet against code.
 
 .PHONY: test
 test: manifests generate fmt vet setup-envtest ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
-
-.PHONY: test-controller-parallel
-test-controller-parallel: setup-envtest ## Run the controller specs in parallel with the race detector through the Ginkgo CLI.
-	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go run github.com/onsi/ginkgo/v2/ginkgo -p -race -v ./internal/controller/
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go run github.com/onsi/ginkgo/v2/ginkgo -p -race -r --skip-package=test/e2e --cover --coverprofile=cover.out
 
 KIND_CLUSTER ?= postgres-database-operator-test-e2e
 E2E_KUBECONFIG ?= $(LOCALBIN)/e2e.kubeconfig

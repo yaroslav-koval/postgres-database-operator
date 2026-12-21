@@ -3,8 +3,8 @@ package controller
 import (
 	"errors"
 	"fmt"
-	"testing"
 
+	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -20,110 +20,6 @@ import (
 	"github.com/yaroslav-koval/postgres-database-operator/internal/postgres"
 )
 
-func TestConditionReason(t *testing.T) {
-	t.Parallel()
-
-	secretNotFound := apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, "postgres-admin")
-
-	cases := []struct {
-		name string
-		err  error
-		want string
-	}{
-		{"admin secret not found", errAdminSecretNotFound, dbv1alpha1.ReasonAdminSecretNotFound},
-		{"secret key not found", errSecretKeyNotFound, dbv1alpha1.ReasonIncorrectResource},
-		{"invalid admin URL", errInvalidAdminURL, dbv1alpha1.ReasonIncorrectResource},
-		{"incorrect secret key", errIncorrectSecretKey, dbv1alpha1.ReasonIncorrectResource},
-		{"admin server changed", errAdminServerChanged, dbv1alpha1.ReasonIncorrectResource},
-		{"postgres invalid URL", postgres.ErrInvalidURL, dbv1alpha1.ReasonIncorrectResource},
-		{"postgres connect", postgres.ErrConnect, dbv1alpha1.ReasonPostgresConnection},
-		{"postgres not owned", postgres.ErrNotOwned, dbv1alpha1.ReasonIncorrectResource},
-		{"postgres password mismatch", postgres.ErrPasswordMismatch, dbv1alpha1.ReasonIncorrectResource},
-		{
-			"wrapped mapped error",
-			fmt.Errorf("reconcile role: %w", postgres.ErrConnect),
-			dbv1alpha1.ReasonPostgresConnection,
-		},
-		{
-			"terminal error",
-			reconcile.TerminalError(postgres.ErrNotOwned),
-			dbv1alpha1.ReasonIncorrectResource,
-		},
-		{
-			"admin secret not found with the API error",
-			fmt.Errorf("%w: %w", errAdminSecretNotFound, secretNotFound),
-			dbv1alpha1.ReasonAdminSecretNotFound,
-		},
-		{"unknown error", errors.New("update failed"), dbv1alpha1.ReasonReconcileFailed},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			g := gomega.NewWithT(t)
-
-			got := conditionReason(tc.err)
-
-			g.Expect(got).To(gomega.Equal(tc.want))
-		})
-	}
-}
-
-func TestCredentialsFromSecret(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name       string
-		data       map[string][]byte
-		want       DBCredentials
-		missingKey string
-	}{
-		{
-			name: "both keys",
-			data: map[string][]byte{
-				connectionSecretKeyURL:      []byte("postgres://app:pwd@db.local:5432/app"),
-				connectionSecretKeyPassword: []byte("pwd"),
-			},
-			want: DBCredentials{password: "pwd", connectionURL: "postgres://app:pwd@db.local:5432/app"},
-		},
-		{
-			name:       "no url key",
-			data:       map[string][]byte{connectionSecretKeyPassword: []byte("pwd")},
-			missingKey: connectionSecretKeyURL,
-		},
-		{
-			name:       "no password key",
-			data:       map[string][]byte{connectionSecretKeyURL: []byte("postgres://app:pwd@db.local:5432/app")},
-			missingKey: connectionSecretKeyPassword,
-		},
-		{
-			name:       "no data",
-			missingKey: connectionSecretKeyURL,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			g := gomega.NewWithT(t)
-
-			got, err := credentialsFromSecret(&corev1.Secret{Data: tc.data})
-
-			if tc.missingKey != "" {
-				g.Expect(err).To(gomega.MatchError(errIncorrectSecretKey))
-				g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(tc.missingKey)))
-
-				return
-			}
-
-			g.Expect(err).NotTo(gomega.HaveOccurred())
-			g.Expect(got).To(gomega.Equal(tc.want))
-		})
-	}
-}
-
 const (
 	testDatabase     = "app_db"
 	testSecretName   = "app-connection"
@@ -132,29 +28,120 @@ const (
 	eventsBufferSize = 10
 )
 
-func TestDesiredConnectionSecretGeneratesNewPassword(t *testing.T) {
-	t.Parallel()
+var _ = ginkgo.Describe("conditionReason", func() {
+	secretNotFound := apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, "postgres-admin")
 
-	g := gomega.NewWithT(t)
-	r, _ := newTestReconciler(t)
-	pgdb := newTestPGDB()
+	ginkgo.DescribeTable("maps an error to a condition reason",
+		func(err error, want string) {
+			got := conditionReason(err)
 
-	_, first, err := r.desiredConnectionSecret(pgdb, testSecretName, testAdminURL)
-	g.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(got).To(gomega.Equal(want))
+		},
+		ginkgo.Entry("admin secret not found", errAdminSecretNotFound, dbv1alpha1.ReasonAdminSecretNotFound),
+		ginkgo.Entry("secret key not found", errSecretKeyNotFound, dbv1alpha1.ReasonIncorrectResource),
+		ginkgo.Entry("invalid admin URL", errInvalidAdminURL, dbv1alpha1.ReasonIncorrectResource),
+		ginkgo.Entry("incorrect secret key", errIncorrectSecretKey, dbv1alpha1.ReasonIncorrectResource),
+		ginkgo.Entry("admin server changed", errAdminServerChanged, dbv1alpha1.ReasonIncorrectResource),
+		ginkgo.Entry("postgres invalid URL", postgres.ErrInvalidURL, dbv1alpha1.ReasonIncorrectResource),
+		ginkgo.Entry("postgres connect", postgres.ErrConnect, dbv1alpha1.ReasonPostgresConnection),
+		ginkgo.Entry("postgres not owned", postgres.ErrNotOwned, dbv1alpha1.ReasonIncorrectResource),
+		ginkgo.Entry("postgres password mismatch", postgres.ErrPasswordMismatch, dbv1alpha1.ReasonIncorrectResource),
+		ginkgo.Entry(
+			"wrapped mapped error",
+			fmt.Errorf("reconcile role: %w", postgres.ErrConnect),
+			dbv1alpha1.ReasonPostgresConnection,
+		),
+		ginkgo.Entry(
+			"terminal error",
+			reconcile.TerminalError(postgres.ErrNotOwned),
+			dbv1alpha1.ReasonIncorrectResource,
+		),
+		ginkgo.Entry(
+			"admin secret not found with the API error",
+			fmt.Errorf("%w: %w", errAdminSecretNotFound, secretNotFound),
+			dbv1alpha1.ReasonAdminSecretNotFound,
+		),
+		ginkgo.Entry("unknown error", errors.New("update failed"), dbv1alpha1.ReasonReconcileFailed),
+	)
+})
 
-	_, second, err := r.desiredConnectionSecret(pgdb, testSecretName, testAdminURL)
-	g.Expect(err).NotTo(gomega.HaveOccurred())
+var _ = ginkgo.Describe("credentialsFromSecret", func() {
+	ginkgo.DescribeTable("reads the credentials of a Secret",
+		func(data map[string][]byte, want DBCredentials, missingKey string) {
+			got, err := credentialsFromSecret(&corev1.Secret{Data: data})
 
-	g.Expect(second.password).NotTo(gomega.Equal(first.password))
-}
+			if missingKey != "" {
+				gomega.Expect(err).To(gomega.MatchError(errIncorrectSecretKey))
+				gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(missingKey)))
 
-func newTestReconciler(t *testing.T) (*PostgresDatabaseReconciler, *events.FakeRecorder) {
-	t.Helper()
+				return
+			}
 
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(got).To(gomega.Equal(want))
+		},
+		ginkgo.Entry(
+			"both keys",
+			map[string][]byte{
+				connectionSecretKeyURL:      []byte("postgres://app:pwd@db.local:5432/app"),
+				connectionSecretKeyPassword: []byte("pwd"),
+			},
+			DBCredentials{password: "pwd", connectionURL: "postgres://app:pwd@db.local:5432/app"},
+			"",
+		),
+		ginkgo.Entry(
+			"no url key",
+			map[string][]byte{connectionSecretKeyPassword: []byte("pwd")},
+			DBCredentials{},
+			connectionSecretKeyURL,
+		),
+		ginkgo.Entry(
+			"no password key",
+			map[string][]byte{connectionSecretKeyURL: []byte("postgres://app:pwd@db.local:5432/app")},
+			DBCredentials{},
+			connectionSecretKeyPassword,
+		),
+		ginkgo.Entry("no data", nil, DBCredentials{}, connectionSecretKeyURL),
+	)
+})
+
+var _ = ginkgo.Describe("desiredConnectionSecret", func() {
+	ginkgo.It("generates a new password on every call", func() {
+		r, _ := newTestReconciler()
+		pgdb := newTestPGDB()
+
+		_, first, err := r.desiredConnectionSecret(pgdb, testSecretName, testAdminURL)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		_, second, err := r.desiredConnectionSecret(pgdb, testSecretName, testAdminURL)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		gomega.Expect(second.password).NotTo(gomega.Equal(first.password))
+	})
+
+	ginkgo.It("rejects an invalid admin URL and records a warning without secrets", func() {
+		r, recorder := newTestReconciler()
+
+		secret, _, err := r.desiredConnectionSecret(newTestPGDB(), testSecretName, invalidAdminURL)
+
+		gomega.Expect(err).To(gomega.MatchError(errInvalidAdminURL))
+		gomega.Expect(secret).To(gomega.BeNil(), "no Secret is built for an invalid admin URL")
+		gomega.Expect(recorder.Events).To(gomega.HaveLen(1))
+
+		recorded := <-recorder.Events
+
+		gomega.Expect(recorded).To(gomega.HavePrefix(
+			corev1.EventTypeWarning + " " + dbv1alpha1.EventReasonPostgresInvalidConnectionString))
+		gomega.Expect(recorded).NotTo(gomega.ContainSubstring("db.local"))
+		gomega.Expect(recorded).NotTo(gomega.ContainSubstring("adminpwd"))
+	})
+})
+
+func newTestReconciler() (*PostgresDatabaseReconciler, *events.FakeRecorder) {
 	scheme := runtime.NewScheme()
 
 	err := dbv1alpha1.AddToScheme(scheme)
-	gomega.NewWithT(t).Expect(err).NotTo(gomega.HaveOccurred())
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	recorder := events.NewFakeRecorder(eventsBufferSize)
 
@@ -170,120 +157,73 @@ func newTestPGDB() *dbv1alpha1.PostgresDatabase {
 	}
 }
 
-func TestDesiredConnectionSecretInvalidAdminURL(t *testing.T) {
-	t.Parallel()
-
-	g := gomega.NewWithT(t)
-	r, recorder := newTestReconciler(t)
-
-	secret, _, err := r.desiredConnectionSecret(newTestPGDB(), testSecretName, invalidAdminURL)
-
-	g.Expect(err).To(gomega.MatchError(errInvalidAdminURL))
-	g.Expect(secret).To(gomega.BeNil())
-	g.Expect(recorder.Events).To(gomega.HaveLen(1))
-
-	recorded := <-recorder.Events
-
-	g.Expect(recorded).To(gomega.HavePrefix(
-		corev1.EventTypeWarning + " " + dbv1alpha1.EventReasonPostgresInvalidConnectionString))
-	g.Expect(recorded).NotTo(gomega.ContainSubstring("db.local"))
-	g.Expect(recorded).NotTo(gomega.ContainSubstring("adminpwd"))
-}
-
-func TestSecretChangedPredicateUpdate(t *testing.T) {
-	t.Parallel()
-
+var _ = ginkgo.Describe("secretChangedPredicate", func() {
 	data := map[string][]byte{"url": []byte("postgres://db.local/postgres")}
 	deletionTimestamp := metav1.Now()
 
-	cases := []struct {
-		name      string
-		objectOld client.Object
-		objectNew client.Object
-		want      bool
-	}{
-		{
-			name:      "same data and a new annotation",
-			objectOld: &corev1.Secret{Data: data},
-			objectNew: &corev1.Secret{
+	ginkgo.DescribeTable("filters Update events",
+		func(objectOld, objectNew client.Object, want bool) {
+			got := secretChangedPredicate().Update(event.UpdateEvent{ObjectOld: objectOld, ObjectNew: objectNew})
+
+			gomega.Expect(got).To(gomega.Equal(want))
+		},
+		ginkgo.Entry(
+			"same data and a new annotation",
+			&corev1.Secret{Data: data},
+			&corev1.Secret{
 				Annotations: map[string]string{"test": "1"},
 				Data:        data,
 			},
-			want: false,
-		},
-		{
-			name:      "deletion timestamp appears and the data is the same",
-			objectOld: &corev1.Secret{Data: data},
-			objectNew: &corev1.Secret{
+			false,
+		),
+		ginkgo.Entry(
+			"deletion timestamp appears and the data is the same",
+			&corev1.Secret{Data: data},
+			&corev1.Secret{
 				DeletionTimestamp: &deletionTimestamp,
 				Data:              data,
 			},
-			want: true,
-		},
-		{
-			name: "deletion timestamp already set and the data is the same",
-			objectOld: &corev1.Secret{
+			true,
+		),
+		ginkgo.Entry(
+			"deletion timestamp already set and the data is the same",
+			&corev1.Secret{
 				DeletionTimestamp: &deletionTimestamp,
 				Data:              data,
 			},
-			objectNew: &corev1.Secret{
+			&corev1.Secret{
 				DeletionTimestamp: &deletionTimestamp,
 				Data:              data,
 			},
-			want: false,
-		},
-		{
-			name:      "value changed",
-			objectOld: &corev1.Secret{Data: data},
-			objectNew: &corev1.Secret{Data: map[string][]byte{"url": []byte("postgres://other.local/postgres")}},
-			want:      true,
-		},
-		{
-			name:      "key added",
-			objectOld: &corev1.Secret{Data: data},
-			objectNew: &corev1.Secret{Data: map[string][]byte{"url": data["url"], "note": []byte("x")}},
-			want:      true,
-		},
-		{
-			name:      "key removed",
-			objectOld: &corev1.Secret{Data: data},
-			objectNew: &corev1.Secret{},
-			want:      true,
-		},
-		{
-			name:      "both without data",
-			objectOld: &corev1.Secret{},
-			objectNew: &corev1.Secret{},
-			want:      false,
-		},
-	}
+			false,
+		),
+		ginkgo.Entry(
+			"value changed",
+			&corev1.Secret{Data: data},
+			&corev1.Secret{Data: map[string][]byte{"url": []byte("postgres://other.local/postgres")}},
+			true,
+		),
+		ginkgo.Entry(
+			"key added",
+			&corev1.Secret{Data: data},
+			&corev1.Secret{Data: map[string][]byte{"url": data["url"], "note": []byte("x")}},
+			true,
+		),
+		ginkgo.Entry("key removed", &corev1.Secret{Data: data}, &corev1.Secret{}, true),
+		ginkgo.Entry("both without data", &corev1.Secret{}, &corev1.Secret{}, false),
+	)
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+	ginkgo.It("passes Create, Delete and Generic events", func() {
+		secret := &corev1.Secret{}
 
-			g := gomega.NewWithT(t)
+		p := secretChangedPredicate()
 
-			got := secretChangedPredicate().Update(event.UpdateEvent{ObjectOld: tc.objectOld, ObjectNew: tc.objectNew})
+		gotCreate := p.Create(event.CreateEvent{Object: secret})
+		gotDelete := p.Delete(event.DeleteEvent{Object: secret})
+		gotGeneric := p.Generic(event.GenericEvent{Object: secret})
 
-			g.Expect(got).To(gomega.Equal(tc.want))
-		})
-	}
-}
-
-func TestSecretChangedPredicateOtherEvents(t *testing.T) {
-	t.Parallel()
-
-	g := gomega.NewWithT(t)
-	secret := &corev1.Secret{}
-
-	p := secretChangedPredicate()
-
-	gotCreate := p.Create(event.CreateEvent{Object: secret})
-	gotDelete := p.Delete(event.DeleteEvent{Object: secret})
-	gotGeneric := p.Generic(event.GenericEvent{Object: secret})
-
-	g.Expect(gotCreate).To(gomega.BeTrue())
-	g.Expect(gotDelete).To(gomega.BeTrue())
-	g.Expect(gotGeneric).To(gomega.BeTrue())
-}
+		gomega.Expect(gotCreate).To(gomega.BeTrue(), "Create events pass")
+		gomega.Expect(gotDelete).To(gomega.BeTrue(), "Delete events pass")
+		gomega.Expect(gotGeneric).To(gomega.BeTrue(), "Generic events pass")
+	})
+})
