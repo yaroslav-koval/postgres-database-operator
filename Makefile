@@ -92,6 +92,7 @@ deploy-test-e2e: kustomize ## Load the image into the e2e Kind cluster, deploy t
 	$(KIND) load docker-image $(IMG) --name $(KIND_CLUSTER)
 	"$(KUSTOMIZE)" build config/e2e | sed 's|controller:latest|$(IMG)|' | "$(KUBECTL)" --kubeconfig "$(E2E_KUBECONFIG)" apply -f -
 	"$(KUBECTL)" --kubeconfig "$(E2E_KUBECONFIG)" -n postgres-database-operator-system rollout status deployment/postgres-database-operator-controller-manager --timeout=2m
+	"$(KUBECTL)" --kubeconfig "$(E2E_KUBECONFIG)" -n default rollout status deployment/postgres --timeout=2m
 
 .PHONY: run-test-e2e
 run-test-e2e: ## Run only the e2e Go tests against the ready e2e cluster
