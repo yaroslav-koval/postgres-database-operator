@@ -54,9 +54,13 @@ func createPostgresDatabase(ctx context.Context, namespace, adminURL, database s
 }
 
 func createAdminSecret(ctx context.Context, namespace string, data map[string]string) *corev1.Secret {
+	return createNamedAdminSecret(ctx, namespace, adminSecretName, data)
+}
+
+func createNamedAdminSecret(ctx context.Context, namespace, name string, data map[string]string) *corev1.Secret {
 	adminSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      adminSecretName,
+			Name:      name,
 			Namespace: namespace,
 			Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
 		},

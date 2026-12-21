@@ -72,7 +72,7 @@ var _ = ginkgo.Describe("PostgresDatabase finalizer and deletion", func() {
 	ginkgo.It("finishes the deletion when the retained connection Secret is already deleted", func(ctx ginkgo.SpecContext) {
 		pgdb := createRetainedPostgresDatabase(ctx, namespace, testpostgres.UniqueName("retain_no_secret"))
 
-		deleteAdminSecret(ctx, pgdb)
+		switchToSecondAdminSecret(ctx, pgdb)
 
 		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonAdminSecretNotFound)
 
@@ -161,12 +161,12 @@ var _ = ginkgo.Describe("PostgresDatabase finalizer and deletion", func() {
 		gomega.Expect(databaseExists(ctx, pgdb.Spec.Database)).To(gomega.BeFalse())
 	})
 
-	ginkgo.It("finishes the deletion after the admin Secret is created again", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("finishes the deletion after the missing admin Secret is created", func(ctx ginkgo.SpecContext) {
 		pgdb := createPostgresDatabase(ctx, namespace, postgresAdminURL, testpostgres.UniqueName("del_admin"))
 
 		expectReady(ctx, pgdb)
 
-		deleteAdminSecret(ctx, pgdb)
+		switchToSecondAdminSecret(ctx, pgdb)
 
 		expectNotReady(ctx, pgdb, dbv1alpha1.ReasonAdminSecretNotFound)
 
@@ -176,7 +176,7 @@ var _ = ginkgo.Describe("PostgresDatabase finalizer and deletion", func() {
 
 		expectFinalizerHeld(ctx, pgdb)
 
-		createAdminSecret(ctx, namespace, map[string]string{secretKeyURL: postgresAdminURL})
+		createNamedAdminSecret(ctx, namespace, secondAdminSecretName, map[string]string{secretKeyURL: postgresAdminURL})
 
 		expectGone(ctx, pgdb)
 

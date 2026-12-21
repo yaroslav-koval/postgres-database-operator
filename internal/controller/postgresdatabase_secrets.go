@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -18,7 +19,33 @@ import (
 	"github.com/yaroslav-koval/postgres-database-operator/internal/postgres"
 )
 
+func (r *PostgresDatabaseReconciler) reconcileAdminURL(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase) (string, error) {
+	secret, err := r.getAdminSecret(ctx, pgdb, dbv1alpha1.ActionProvision)
+	if err != nil {
+		return "", err
+	}
+
+	if err = r.reconcileAdminSecretFinalizer(ctx, logger, pgdb, secret); err != nil {
+		return "", err
+	}
+
+	if err = r.cleanupAdminSecretFinalizers(ctx, logger, pgdb, secret.Name); err != nil {
+		return "", err
+	}
+
+	return r.adminURLFromSecret(logger, pgdb, secret, dbv1alpha1.ActionProvision)
+}
+
 func (r *PostgresDatabaseReconciler) getAdminURL(ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, eventAction string) (string, error) {
+	secret, err := r.getAdminSecret(ctx, pgdb, eventAction)
+	if err != nil {
+		return "", err
+	}
+
+	return r.adminURLFromSecret(logger, pgdb, secret, eventAction)
+}
+
+func (r *PostgresDatabaseReconciler) getAdminSecret(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, eventAction string) (*corev1.Secret, error) {
 	secret := &corev1.Secret{}
 
 	if err := r.Get(ctx, types.NamespacedName{
@@ -30,12 +57,72 @@ func (r *PostgresDatabaseReconciler) getAdminURL(ctx context.Context, logger log
 				dbv1alpha1.EventReasonAdminSecretNotFound, eventAction,
 				"Admin secret %q not found", pgdb.Spec.External.AdminSecretRef.Name)
 
-			return "", fmt.Errorf("%w: %w", errAdminSecretNotFound, err)
+			return nil, fmt.Errorf("%w: %w", errAdminSecretNotFound, err)
 		}
 
-		return "", err
+		return nil, err
 	}
 
+	return secret, nil
+}
+
+func (r *PostgresDatabaseReconciler) reconcileAdminSecretFinalizer(
+	ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, secret *corev1.Secret,
+) error {
+	if !secret.DeletionTimestamp.IsZero() {
+		r.Recorder.Eventf(secret, pgdb, corev1.EventTypeWarning,
+			dbv1alpha1.EventReasonAdminSecretInUse, dbv1alpha1.ActionProvision,
+			"Admin secret %q is being deleted but PostgresDatabase %q still uses it", secret.Name, pgdb.Name)
+
+		return nil
+	}
+
+	if !controllerutil.AddFinalizer(secret, adminSecretFinalizerName(pgdb)) {
+		return nil
+	}
+
+	if err := r.Update(ctx, secret); err != nil {
+		return err
+	}
+
+	logger.Info("Admin secret finalizer is added", "name", secret.Name)
+
+	return nil
+}
+
+func (r *PostgresDatabaseReconciler) cleanupAdminSecretFinalizers(
+	ctx context.Context, logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, keepSecretName string,
+) error {
+	secrets := &corev1.SecretList{}
+
+	if err := r.List(ctx, secrets, client.InNamespace(pgdb.Namespace)); err != nil {
+		return err
+	}
+
+	finalizer := adminSecretFinalizerName(pgdb)
+
+	for i := range secrets.Items {
+		secret := &secrets.Items[i]
+
+		if secret.Name == keepSecretName || !controllerutil.RemoveFinalizer(secret, finalizer) {
+			continue
+		}
+
+		if err := r.Update(ctx, secret); err != nil {
+			return err
+		}
+
+		logger.Info("Admin secret finalizer is removed", "name", secret.Name)
+	}
+
+	return nil
+}
+
+func adminSecretFinalizerName(pgdb *dbv1alpha1.PostgresDatabase) string {
+	return dbv1alpha1.APIGroup + "/" + string(pgdb.UID)
+}
+
+func (r *PostgresDatabaseReconciler) adminURLFromSecret(logger logr.Logger, pgdb *dbv1alpha1.PostgresDatabase, secret *corev1.Secret, eventAction string) (string, error) {
 	adminURL, ok := secret.Data[pgdb.Spec.External.AdminSecretRef.Key]
 	if !ok {
 		r.Recorder.Eventf(pgdb, nil, corev1.EventTypeWarning,

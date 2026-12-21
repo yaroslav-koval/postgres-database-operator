@@ -188,10 +188,11 @@ func TestDesiredConnectionSecretInvalidAdminURL(t *testing.T) {
 	g.Expect(recorded).NotTo(gomega.ContainSubstring("adminpwd"))
 }
 
-func TestSecretDataChangedPredicateUpdate(t *testing.T) {
+func TestSecretChangedPredicateUpdate(t *testing.T) {
 	t.Parallel()
 
 	data := map[string][]byte{"url": []byte("postgres://db.local/postgres")}
+	deletionTimestamp := metav1.Now()
 
 	cases := []struct {
 		name      string
@@ -205,6 +206,27 @@ func TestSecretDataChangedPredicateUpdate(t *testing.T) {
 			objectNew: &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"test": "1"}},
 				Data:       data,
+			},
+			want: false,
+		},
+		{
+			name:      "deletion timestamp appears and the data is the same",
+			objectOld: &corev1.Secret{Data: data},
+			objectNew: &corev1.Secret{
+				DeletionTimestamp: &deletionTimestamp,
+				Data:              data,
+			},
+			want: true,
+		},
+		{
+			name: "deletion timestamp already set and the data is the same",
+			objectOld: &corev1.Secret{
+				DeletionTimestamp: &deletionTimestamp,
+				Data:              data,
+			},
+			objectNew: &corev1.Secret{
+				DeletionTimestamp: &deletionTimestamp,
+				Data:              data,
 			},
 			want: false,
 		},
@@ -240,20 +262,20 @@ func TestSecretDataChangedPredicateUpdate(t *testing.T) {
 
 			g := gomega.NewWithT(t)
 
-			got := secretDataChangedPredicate().Update(event.UpdateEvent{ObjectOld: tc.objectOld, ObjectNew: tc.objectNew})
+			got := secretChangedPredicate().Update(event.UpdateEvent{ObjectOld: tc.objectOld, ObjectNew: tc.objectNew})
 
 			g.Expect(got).To(gomega.Equal(tc.want))
 		})
 	}
 }
 
-func TestSecretDataChangedPredicateOtherEvents(t *testing.T) {
+func TestSecretChangedPredicateOtherEvents(t *testing.T) {
 	t.Parallel()
 
 	g := gomega.NewWithT(t)
 	secret := &corev1.Secret{}
 
-	p := secretDataChangedPredicate()
+	p := secretChangedPredicate()
 
 	gotCreate := p.Create(event.CreateEvent{Object: secret})
 	gotDelete := p.Delete(event.DeleteEvent{Object: secret})

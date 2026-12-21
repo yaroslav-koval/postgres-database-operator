@@ -138,7 +138,7 @@ func (r *PostgresDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}()
 
-	adminURL, err := r.getAdminURL(ctx, logger, pgdb, dbv1alpha1.ActionProvision)
+	adminURL, err := r.reconcileAdminURL(ctx, logger, pgdb)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -305,14 +305,14 @@ func (r *PostgresDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&corev1.Secret{},
 			// admin secret operations trigger pgdb.Reconcile()
 			handler.EnqueueRequestsFromMapFunc(watchesMappingFunc),
-			// to watch only "data" updates
-			builder.WithPredicates(secretDataChangedPredicate()),
+			// to watch only "data" updates and the deletion timestamp appearing
+			builder.WithPredicates(secretChangedPredicate()),
 		).
 		Named("postgresdatabase").
 		Complete(r)
 }
 
-func secretDataChangedPredicate() predicate.Funcs {
+func secretChangedPredicate() predicate.Funcs {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			objectOld, ok := e.ObjectOld.(*corev1.Secret)
@@ -325,7 +325,9 @@ func secretDataChangedPredicate() predicate.Funcs {
 				return false
 			}
 
-			return !maps.EqualFunc(objectOld.Data, objectNew.Data, bytes.Equal)
+			deletionStarted := objectOld.DeletionTimestamp.IsZero() && !objectNew.DeletionTimestamp.IsZero()
+
+			return deletionStarted || !maps.EqualFunc(objectOld.Data, objectNew.Data, bytes.Equal)
 		},
 	}
 }

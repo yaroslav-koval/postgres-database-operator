@@ -29,6 +29,10 @@ func (r *PostgresDatabaseReconciler) cleanupAndRemoveFinalizer(
 		return err
 	}
 
+	if err := r.cleanupAdminSecretFinalizers(ctx, logger, pgdb, ""); err != nil {
+		return err
+	}
+
 	controllerutil.RemoveFinalizer(pgdb, finalizerName)
 
 	if err := r.Update(ctx, pgdb); err != nil {
