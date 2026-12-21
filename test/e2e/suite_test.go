@@ -14,9 +14,13 @@ import (
 	"github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	dbv1alpha1 "github.com/yaroslav-koval/postgres-database-operator/api/v1alpha1"
 )
 
 const (
@@ -48,12 +52,26 @@ var _ = ginkgo.BeforeSuite(func() {
 	cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-	k8sClient, err = client.New(cfg, client.Options{})
+	scheme := addResourcesToScheme()
+
+	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	clientset, err = kubernetes.NewForConfig(cfg)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 })
+
+func addResourcesToScheme() *runtime.Scheme {
+	scheme := runtime.NewScheme()
+
+	err := clientgoscheme.AddToScheme(scheme)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	err = dbv1alpha1.AddToScheme(scheme)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	return scheme
+}
 
 var _ = ginkgo.BeforeEach(func() {
 	// the cleanup is needed for parallel and non-parallel tests.

@@ -13,8 +13,12 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/util/rand"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	dbv1alpha1 "github.com/yaroslav-koval/postgres-database-operator/api/v1alpha1"
 )
 
 const (
@@ -25,6 +29,12 @@ const (
 	tokenFile         = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	curlPodName       = "curl"
 	curlBase          = `curl -sk -o /dev/null -w '%{http_code}' `
+
+	psqlScript = `for i in 1 2 3; do psql "$DATABASE_URL" -c "$SQL" && exit 0; ` +
+		`[ "$i" = 3 ] || sleep 1; done; exit 1`
+	psqlImage            = "postgres:17"
+	adminSecretName      = "postgres-admin"
+	adminSecretNamespace = "default"
 )
 
 func getOperatorPod(ctx context.Context) (*corev1.Pod, error) {
@@ -60,7 +70,7 @@ func podLog(ctx context.Context, namespace, name string) (string, error) {
 }
 
 func createNamespace(ctx context.Context) string {
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "e2e-"}}
+	ns := &corev1.Namespace{GenerateName: "e2e-"}
 
 	err := k8sClient.Create(ctx, ns)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -73,7 +83,7 @@ func createNamespace(ctx context.Context) string {
 }
 
 func createServiceAccount(ctx context.Context, namespace string) string {
-	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "metrics-client", Namespace: namespace}}
+	sa := &corev1.ServiceAccount{Name: "metrics-client", Namespace: namespace}
 
 	err := k8sClient.Create(ctx, sa)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -83,9 +93,9 @@ func createServiceAccount(ctx context.Context, namespace string) string {
 
 func bindMetricsReader(ctx context.Context, namespace, serviceAccount string) {
 	binding := &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{GenerateName: "e2e-metrics-reader-"},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: metricsReaderRole},
-		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: serviceAccount, Namespace: namespace}},
+		GenerateName: "e2e-metrics-reader-",
+		RoleRef:      rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: metricsReaderRole},
+		Subjects:     []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: serviceAccount, Namespace: namespace}},
 	}
 
 	err := k8sClient.Create(ctx, binding)
@@ -113,7 +123,8 @@ func metricsHTTPCode(ctx context.Context, namespace, serviceAccount string, with
 	}
 
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: curlPodName, Namespace: namespace},
+		Name:      curlPodName,
+		Namespace: namespace,
 		Spec: corev1.PodSpec{
 			RestartPolicy:      corev1.RestartPolicyNever,
 			ServiceAccountName: serviceAccount,
@@ -138,4 +149,106 @@ func metricsHTTPCode(ctx context.Context, namespace, serviceAccount string, with
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	return code
+}
+
+func copyAdminSecret(ctx context.Context, namespace string) string {
+	source := &corev1.Secret{}
+
+	err := k8sClient.Get(ctx, client.ObjectKey{Namespace: adminSecretNamespace, Name: adminSecretName}, source)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	secret := &corev1.Secret{
+		Name:      adminSecretName,
+		Namespace: namespace,
+		Labels:    map[string]string{dbv1alpha1.WatchedLabel: dbv1alpha1.WatchedValue},
+		Data:      source.Data,
+	}
+
+	err = k8sClient.Create(ctx, secret)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	return secret.Name
+}
+
+func createPostgresDatabase(ctx context.Context, namespace string) *dbv1alpha1.PostgresDatabase {
+	pgdb := &dbv1alpha1.PostgresDatabase{
+		Name:      "app",
+		Namespace: namespace,
+		Spec: dbv1alpha1.PostgresDatabaseSpec{
+			Database: "e2e_" + rand.String(8),
+			External: dbv1alpha1.ExternalSpec{
+				AdminSecretRef: dbv1alpha1.SecretKeyRef{Name: adminSecretName, Key: "url"},
+			},
+		},
+	}
+
+	err := k8sClient.Create(ctx, pgdb)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	deleteAndWaitGoneAfterTest(pgdb)
+
+	gomega.Eventually(ctx, func(g gomega.Gomega) {
+		getErr := k8sClient.Get(ctx, client.ObjectKeyFromObject(pgdb), pgdb)
+		g.Expect(getErr).NotTo(gomega.HaveOccurred())
+		g.Expect(meta.IsStatusConditionTrue(pgdb.Status.Conditions, dbv1alpha1.ConditionReady)).To(gomega.BeTrue())
+	}).Should(gomega.Succeed())
+
+	return pgdb
+}
+
+func deleteAndWaitGoneAfterTest(obj client.Object) {
+	ginkgo.DeferCleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+
+		defer cancel()
+
+		err := k8sClient.Delete(ctx, obj)
+		gomega.Expect(client.IgnoreNotFound(err)).NotTo(gomega.HaveOccurred())
+
+		gomega.Eventually(ctx, func(g gomega.Gomega) {
+			getErr := k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+			g.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue())
+		}).Should(gomega.Succeed())
+	})
+}
+
+func connectionSecretName(pgdb *dbv1alpha1.PostgresDatabase) string {
+	return pgdb.Name + "-connection"
+}
+
+func runPsql(ctx context.Context, namespace, secretName, sql string) corev1.PodPhase {
+	pod := &corev1.Pod{
+		GenerateName: "psql-",
+		Namespace:    namespace,
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers: []corev1.Container{{
+				Name:    "psql",
+				Image:   psqlImage,
+				Command: []string{"sh", "-c", psqlScript},
+				Env: []corev1.EnvVar{
+					{
+						Name: "DATABASE_URL",
+						ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+							Name: secretName,
+							Key:  "url",
+						}},
+					},
+					{Name: "PGCONNECT_TIMEOUT", Value: "2"},
+					{Name: "SQL", Value: sql},
+				},
+			}},
+		},
+	}
+
+	err := k8sClient.Create(ctx, pod)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	gomega.Eventually(ctx, func(g gomega.Gomega) {
+		getErr := k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)
+		g.Expect(getErr).NotTo(gomega.HaveOccurred())
+		g.Expect(pod.Status.Phase).To(gomega.BeElementOf(corev1.PodSucceeded, corev1.PodFailed))
+	}).Should(gomega.Succeed())
+
+	return pod.Status.Phase
 }
