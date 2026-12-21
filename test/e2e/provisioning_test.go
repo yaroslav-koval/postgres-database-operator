@@ -18,7 +18,7 @@ var _ = ginkgo.Describe("Provisioning", func() {
 
 		pgdb := createPostgresDatabase(ctx, namespace, dbv1alpha1.DeletionPolicyDelete)
 
-		phase := runPsql(ctx, namespace, connectionSecretName(pgdb), "select 1")
+		phase := runPsql(ctx, namespace, connectionSecretName(pgdb))
 
 		gomega.Expect(phase).To(gomega.Equal(corev1.PodSucceeded))
 	})

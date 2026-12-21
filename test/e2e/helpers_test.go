@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	dbv1alpha1 "github.com/yaroslav-koval/postgres-database-operator/api/v1alpha1"
 )
@@ -32,7 +33,7 @@ const (
 	curlPodName       = "curl"
 	curlBase          = `curl -sk -o /dev/null -w '%{http_code}' `
 
-	psqlScript           = `psql "$DATABASE_URL" -c "$SQL"`
+	psqlScript           = `psql "$DATABASE_URL" -c "select 1"`
 	psqlImage            = "postgres:17"
 	adminSecretName      = "postgres-admin"
 	adminSecretNamespace = "default"
@@ -229,7 +230,7 @@ func deleteAndWaitGoneAfterTest(obj client.Object) {
 	})
 }
 
-func copyConnectionSecret(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) string {
+func copyConnectionSecret(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase, namespace string) string {
 	source := &corev1.Secret{}
 
 	err := k8sClient.Get(ctx, client.ObjectKey{Namespace: pgdb.Namespace, Name: connectionSecretName(pgdb)}, source)
@@ -237,7 +238,7 @@ func copyConnectionSecret(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase
 
 	secret := &corev1.Secret{
 		Name:      connectionSecretName(pgdb) + "-copy",
-		Namespace: pgdb.Namespace,
+		Namespace: namespace,
 		Data:      source.Data,
 	}
 
@@ -261,7 +262,7 @@ func deletePostgresDatabase(ctx context.Context, pgdb *dbv1alpha1.PostgresDataba
 	}).Should(gomega.Succeed())
 }
 
-func runPsql(ctx context.Context, namespace, secretName, sql string) corev1.PodPhase {
+func runPsql(ctx context.Context, namespace, secretName string) corev1.PodPhase {
 	pod := &corev1.Pod{
 		GenerateName: "psql-",
 		Namespace:    namespace,
@@ -280,7 +281,6 @@ func runPsql(ctx context.Context, namespace, secretName, sql string) corev1.PodP
 						}},
 					},
 					{Name: "PGCONNECT_TIMEOUT", Value: "2"},
-					{Name: "SQL", Value: sql},
 				},
 			}},
 		},
@@ -337,4 +337,60 @@ func scaleOperator(ctx context.Context, replicas int32) {
 		g.Expect(podReady(&pods.Items[0])).To(gomega.BeTrue(),
 			"operator Pod %s must be Ready", pods.Items[0].Name)
 	}).Should(gomega.Succeed())
+}
+
+func deleteNamespace(ctx context.Context, name string) {
+	err := k8sClient.Delete(ctx, &corev1.Namespace{Name: name})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+}
+
+func waitNamespaceGone(ctx context.Context, name string) {
+	gomega.Eventually(ctx, func(g gomega.Gomega) {
+		getErr := k8sClient.Get(ctx, client.ObjectKey{Name: name}, &corev1.Namespace{})
+		g.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue())
+	}).Should(gomega.Succeed(), "namespace %s must be deleted", name)
+}
+
+func deleteSecretAndWaitGone(ctx context.Context, namespace, name string) {
+	secret := &corev1.Secret{Name: name, Namespace: namespace}
+
+	err := k8sClient.Delete(ctx, secret)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	gomega.Eventually(ctx, func(g gomega.Gomega) {
+		getErr := k8sClient.Get(ctx, client.ObjectKeyFromObject(secret), secret)
+		g.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue())
+	}).Should(gomega.Succeed(), "Secret %s/%s must be deleted", namespace, name)
+}
+
+func removeFinalizer(ctx context.Context, obj client.Object, finalizer string) {
+	gomega.Eventually(ctx, func(g gomega.Gomega) {
+		getErr := k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+		if getErr != nil {
+			g.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue())
+
+			return
+		}
+
+		controllerutil.RemoveFinalizer(obj, finalizer)
+
+		updateErr := k8sClient.Update(ctx, obj)
+		if updateErr != nil {
+			g.Expect(apierrors.IsNotFound(updateErr)).To(gomega.BeTrue())
+		}
+	}).Should(gomega.Succeed())
+}
+
+func namespaceCondition(
+	namespace *corev1.Namespace, conditionType corev1.NamespaceConditionType,
+) *corev1.NamespaceCondition {
+	index := slices.IndexFunc(namespace.Status.Conditions, func(c corev1.NamespaceCondition) bool {
+		return c.Type == conditionType
+	})
+
+	if index < 0 {
+		return nil
+	}
+
+	return &namespace.Status.Conditions[index]
 }

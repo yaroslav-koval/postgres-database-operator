@@ -20,7 +20,7 @@ var _ = ginkgo.Describe("Deletion", func() {
 			copyAdminSecret(ctx, namespace)
 
 			pgdb := createPostgresDatabase(ctx, namespace, dbv1alpha1.DeletionPolicyDelete)
-			secretCopy := copyConnectionSecret(ctx, pgdb)
+			secretCopy := copyConnectionSecret(ctx, pgdb, pgdb.Namespace)
 
 			deletePostgresDatabase(ctx, pgdb)
 
@@ -30,7 +30,7 @@ var _ = ginkgo.Describe("Deletion", func() {
 				g.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue())
 			}).Should(gomega.Succeed())
 
-			phase := runPsql(ctx, namespace, secretCopy, "select 1")
+			phase := runPsql(ctx, namespace, secretCopy)
 
 			gomega.Expect(phase).To(gomega.Equal(corev1.PodFailed))
 		})
@@ -54,7 +54,7 @@ var _ = ginkgo.Describe("Deletion", func() {
 
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-			phase := runPsql(ctx, namespace, connectionSecretName(pgdb), "select 1")
+			phase := runPsql(ctx, namespace, connectionSecretName(pgdb))
 
 			gomega.Expect(phase).To(gomega.Equal(corev1.PodSucceeded),
 				"the app login must still work: the connection Secret is valid and the database exists")
