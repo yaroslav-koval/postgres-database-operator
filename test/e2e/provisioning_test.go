@@ -7,6 +7,8 @@ import (
 	"github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+
+	dbv1alpha1 "github.com/yaroslav-koval/postgres-database-operator/api/v1alpha1"
 )
 
 var _ = ginkgo.Describe("Provisioning", func() {
@@ -14,7 +16,7 @@ var _ = ginkgo.Describe("Provisioning", func() {
 		namespace := createNamespace(ctx)
 		copyAdminSecret(ctx, namespace)
 
-		pgdb := createPostgresDatabase(ctx, namespace)
+		pgdb := createPostgresDatabase(ctx, namespace, dbv1alpha1.DeletionPolicyDelete)
 
 		phase := runPsql(ctx, namespace, connectionSecretName(pgdb), "select 1")
 

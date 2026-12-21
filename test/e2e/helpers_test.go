@@ -30,8 +30,7 @@ const (
 	curlPodName       = "curl"
 	curlBase          = `curl -sk -o /dev/null -w '%{http_code}' `
 
-	psqlScript = `for i in 1 2 3; do psql "$DATABASE_URL" -c "$SQL" && exit 0; ` +
-		`[ "$i" = 3 ] || sleep 1; done; exit 1`
+	psqlScript           = `psql "$DATABASE_URL" -c "$SQL"`
 	psqlImage            = "postgres:17"
 	adminSecretName      = "postgres-admin"
 	adminSecretNamespace = "default"
@@ -151,7 +150,7 @@ func metricsHTTPCode(ctx context.Context, namespace, serviceAccount string, with
 	return code
 }
 
-func copyAdminSecret(ctx context.Context, namespace string) string {
+func copyAdminSecret(ctx context.Context, namespace string) {
 	source := &corev1.Secret{}
 
 	err := k8sClient.Get(ctx, client.ObjectKey{Namespace: adminSecretNamespace, Name: adminSecretName}, source)
@@ -166,16 +165,17 @@ func copyAdminSecret(ctx context.Context, namespace string) string {
 
 	err = k8sClient.Create(ctx, secret)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-	return secret.Name
 }
 
-func createPostgresDatabase(ctx context.Context, namespace string) *dbv1alpha1.PostgresDatabase {
+func createPostgresDatabase(
+	ctx context.Context, namespace string, policy dbv1alpha1.DeletionPolicy,
+) *dbv1alpha1.PostgresDatabase {
 	pgdb := &dbv1alpha1.PostgresDatabase{
 		Name:      "app",
 		Namespace: namespace,
 		Spec: dbv1alpha1.PostgresDatabaseSpec{
-			Database: "e2e_" + rand.String(8),
+			Database:       "e2e_" + rand.String(8),
+			DeletionPolicy: policy,
 			External: dbv1alpha1.ExternalSpec{
 				AdminSecretRef: dbv1alpha1.SecretKeyRef{Name: adminSecretName, Key: "url"},
 			},
@@ -212,8 +212,36 @@ func deleteAndWaitGoneAfterTest(obj client.Object) {
 	})
 }
 
+func copyConnectionSecret(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) string {
+	source := &corev1.Secret{}
+
+	err := k8sClient.Get(ctx, client.ObjectKey{Namespace: pgdb.Namespace, Name: connectionSecretName(pgdb)}, source)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	secret := &corev1.Secret{
+		Name:      connectionSecretName(pgdb) + "-copy",
+		Namespace: pgdb.Namespace,
+		Data:      source.Data,
+	}
+
+	err = k8sClient.Create(ctx, secret)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	return secret.Name
+}
+
 func connectionSecretName(pgdb *dbv1alpha1.PostgresDatabase) string {
 	return pgdb.Name + "-connection"
+}
+
+func deletePostgresDatabase(ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase) {
+	err := k8sClient.Delete(ctx, pgdb)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	gomega.Eventually(ctx, func(g gomega.Gomega) {
+		getErr := k8sClient.Get(ctx, client.ObjectKeyFromObject(pgdb), pgdb)
+		g.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue())
+	}).Should(gomega.Succeed())
 }
 
 func runPsql(ctx context.Context, namespace, secretName, sql string) corev1.PodPhase {
