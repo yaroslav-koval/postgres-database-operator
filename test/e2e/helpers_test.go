@@ -14,6 +14,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -348,4 +349,26 @@ func waitNamespaceGone(ctx context.Context, name string) {
 		getErr := k8sClient.Get(ctx, client.ObjectKey{Name: name}, &corev1.Namespace{})
 		g.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue())
 	}).Should(gomega.Succeed(), "namespace %s must be deleted", name)
+}
+
+func listAdminSecretNotFoundEvents(
+	ctx context.Context, pgdb *dbv1alpha1.PostgresDatabase,
+) ([]eventsv1.Event, error) {
+	list := &eventsv1.EventList{}
+
+	err := k8sClient.List(ctx, list, client.InNamespace(pgdb.Namespace))
+	if err != nil {
+		return nil, fmt.Errorf("list events in %s: %w", pgdb.Namespace, err)
+	}
+
+	return slices.DeleteFunc(list.Items, func(event eventsv1.Event) bool {
+		return event.Reason != dbv1alpha1.EventReasonAdminSecretNotFound ||
+			event.Type != corev1.EventTypeWarning ||
+			event.Regarding.Kind != "PostgresDatabase" ||
+			event.Regarding.Name != pgdb.Name
+	}), nil
+}
+
+func isRepeatedSeries(event eventsv1.Event) bool {
+	return event.Series != nil && event.Series.Count >= 2
 }
